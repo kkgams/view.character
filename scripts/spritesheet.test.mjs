@@ -172,6 +172,30 @@ test("empty selection or no equipped parts clears the canvas without fabrication
     assert.deepEqual(commits, [null, null])
 })
 
+test("a dependent draws only on sheets with its owner and never requests an orphan pack", async (t) => {
+    const { view, item, motions } = fixture(t)
+    view.slots.push({ id: "attachment", requiredItems: [item.id] })
+    view.parts.attachment = "attached"
+    view.colors.attachment = "original"
+    view.items.set("attached", { ...item, id: "attached", slot: "attachment", sheets: new Map(item.sheets) })
+    item.sheets.delete("first")
+    const [source] = await view.packCache.get(view.packKey(item, motions[1]))
+    const attachment = {
+        ...source,
+        item: "attached",
+        slot: "attachment",
+        layer: 2,
+        image: { ...source.image, pixels: new Uint8ClampedArray([99, 0, 0, 255]) },
+    }
+    view.packCache.set(view.packKey(view.item("attached"), motions[1]), Promise.resolve([attachment]))
+    await view.prepareSelectedPacks()
+    assert.equal(view.packCache.has(view.packKey(view.item("attached"), motions[0])), false)
+    await view.renderSpritesheet(view.previewRequest)
+    const pixels = view.previewClip.frames[0].canvas.pixels
+    assert.ok(pixels.slice(0, 32).every((n) => n === 0))
+    assert.deepEqual([...pixels.slice(32)], [99, 0, 0, 255, 0, 0, 0, 0])
+})
+
 test("unsupported animation gets transparent space, not substituted frames", async (t) => {
     const { view, item } = fixture(t)
     item.sheets.delete("first")
@@ -239,4 +263,36 @@ test("mode switching mounts only active controls without relying on overridden h
         mounted.map((node) => node.name),
         ["animation", "facing"],
     )
+})
+
+test("one incompatible drawing omits the entire pack and its dependents, not other bodies or sheets", async (t) => {
+    const { view, item, motions } = fixture(t)
+    const [first, second] = motions
+    const [base] = await view.packCache.get(view.packKey(item, first))
+    const good = { ...base, id: "back", item: "coat", slot: "outer", body: "mf", layer: 2 }
+    const bad = { ...good, id: "front", body: "m", layer: 3, image: { ...base.image, width: 3 } }
+    const trim = { ...good, id: "buttons", item: "trim", slot: "detail", layer: 4 }
+    for (const [pack, requiredItems] of [
+        [[good, bad], []],
+        [[trim], ["coat"]],
+    ]) {
+        const { item: id, slot } = pack[0]
+        view.slots.push({ id: slot, requiredItems })
+        view.parts[slot] = id
+        view.colors[slot] = item.palette
+        const entry = { ...item, id, slot, name: id, sheets: new Map([[first.id, pack]]) }
+        view.items.set(id, entry)
+        view.packCache.set(view.packKey(entry, first), Promise.resolve(pack))
+    }
+    await view.prepareSelectedPacks()
+    const coat = view.item("coat")
+    assert.equal(view.itemMotionStatus(coat, first), "geometry-mismatch")
+    assert.match(view.itemMotionDetails("geometry-mismatch", first), /dimensions/)
+    assert.deepEqual(view.motionAvailability(first).supported, [item.id])
+    assert.deepEqual(view.motionAvailability(first).missing, ["coat", "trim"])
+    assert.deepEqual(view.motionAvailability(second).supported, [item.id])
+    await view.renderSpritesheet(view.previewRequest)
+    assert.equal(view.previewClip.frames[0].canvas.pixels[0], 10)
+    view.body = "f"
+    assert.equal(view.itemMotionStatus(coat, first), "supported")
 })

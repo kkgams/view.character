@@ -17,7 +17,8 @@ database-required animation geometry/timing and indexed-only expectations.
 ## SQL ordering and animation packs
 
 SQL result ordering is the sole ordering authority. Slots use
-`ORDER BY "order", id`; the View does not validate order values. Startup and Reset
+`ORDER BY "order", id`; the View does not validate order values. The slots query
+excludes slots without any catalog items. Startup and Reset
 leave all equipment slots empty; every slot may unequip.
 
 SQLite `animations` supplies only `id, name`. Temporary explicit
@@ -26,15 +27,27 @@ geometry, directions, sequence and timing. Frames last 100ms, except idle frames
 at 400ms. Climb and hurt use S only; other supported animations use NESW.
 Unsupported animation IDs fail visibly rather than inferring settings.
 
-`selectAnimationPack(item, state, database = sql)` selects from SQL-ordered cached
-`item.sheets` metadata: first body compatible with `state.body`, then every
-drawing/mask row with that exact body value. It fetches raw sprite BLOB rows by
-bound exact opaque primary-key IDs, using
-`WHERE item = ? AND animation = ? AND body = ? AND id IN (...) ORDER BY id`
-in chunks of at most 256 IDs. Missing or changed returned pack IDs fail loudly
-and require Reset. Character body is temporarily `m`; never parse sprite ID
-suffixes. Later body/pack policy changes belong only in `selectAnimationPack`,
-with its signature unchanged. Unsupported equipped
+`selectAnimationPack(item, state, database = sql)` selects every drawing and
+mask in the animation whose `body` contains the selected body code. Layers may
+use different body groups: for `m`, both an `mflp` background and an `ml`
+foreground belong to the pack, but an `fp` foreground does not. Keep the SQL ID
+order from `item.sheets` across groups; never parse sprite ID suffixes. Fetch
+BLOBs by bound opaque keys in batches of at most 256 IDs using
+`WHERE item = ? AND animation = ? AND id IN (...) ORDER BY id`. Verify each
+returned ID, item, animation, exact body group, layer and mask against the cached
+metadata. Missing, changed, extra or reordered rows fail and require Reset.
+
+Sheet dimensions are known only after decoding the selected BLOBs. If any
+matching component has the wrong dimensions, omit the **whole item** for that
+body and animation, then resolve dependent items again. Equipment stays selected.
+The cell reports incompatible dimensions and spritesheet status lists affected
+choices. Do not crop, stretch, pad or infer a new frame layout. Malformed images
+and duplicate drawing layers still fail rendering.
+
+Before loading packs or composing frames, resolve equipment dependencies for
+each animation independently. Only drawable equipped items reachable from
+unconditional slots can unlock dependents. Any reachable compatible parent
+suffices, regardless of board placement. Unsupported equipped
 parts are omitted with reason-specific warning/danger states, without invented
 frames or Idle substitutions.
 
@@ -134,7 +147,7 @@ elements. Transparency remains pending; no View-local CSS is added.
 
 Startup/Reset still issues exactly two queries: slots and animations through
 Host `/util/sql.js`. No slot is selected; inventory and recolor controls start
-empty. Slot activation first loads item metadata (`id, name, slot, palette`)
+empty. Slot activation first loads item metadata (`id, name, slot, palette, category`)
 with `WHERE slot = ?`. The approved flow is **data → icons → compatibility**:
 show cells immediately after metadata loads, progressively fetch, decode and
 publish the currently demanded inventory icons, then yield for paint before

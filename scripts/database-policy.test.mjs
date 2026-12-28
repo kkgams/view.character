@@ -1,5 +1,5 @@
 const slotQuery =
-    'SELECT id, name, icon, (SELECT json_group_array(item) FROM "item-slots" WHERE slot = slots.id) AS requiredItems FROM slots ORDER BY "order", id'
+    'SELECT id, name, icon, (SELECT json_group_array(item) FROM "item-slots" WHERE slot = slots.id) AS requiredItems FROM slots WHERE EXISTS (SELECT 1 FROM items WHERE slot = slots.id) ORDER BY "order", id'
 
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
@@ -20,7 +20,7 @@ function policy(database = {}) {
 }
 const spriteColumns = ["id", "item", "animation", "layer", "mask", "body", "data"]
 const packQuery = (count) =>
-    `SELECT id, item, animation, layer, mask, body, data FROM sprites WHERE item = ? AND animation = ? AND body = ? AND id IN (${Array(count).fill("?").join(", ")}) ORDER BY id`
+    `SELECT id, item, animation, layer, mask, body, data FROM sprites WHERE item = ? AND animation = ? AND id IN (${Array(count).fill("?").join(", ")}) ORDER BY id`
 const item = { id: "body/base" }
 const state = { animation: "walk", body: "m" }
 const withRows = (rows) => ({ ...item, sheets: new Map([["walk", rows]]) })
@@ -33,18 +33,17 @@ const sprite = (id, body, layer = 10, mask = 0) => ({
     body,
     data: [1, 2, 3],
 })
-function selectionDatabase(rows) {
+function selectionDatabase(rows, body = state.body) {
     const calls = []
     return {
         calls,
         async queryObjects(...args) {
             calls.push(args)
-            const first = rows.find((row) => row.body.includes(state.body))
-            const pack = rows.filter((row) => row.body === first.body)
+            const pack = rows.filter((row) => row.body.includes(body))
             assert.deepEqual(args, [
                 packQuery(pack.length),
                 spriteColumns,
-                ["body/base", state.animation, first.body, ...pack.map((row) => row.id)],
+                ["body/base", state.animation, ...pack.map((row) => row.id)],
             ])
             return pack
         },
@@ -80,7 +79,7 @@ test("climb and hurt explicitly use south-only geometry rather than invented NES
     }
 })
 
-test("pack query is parameterized and selects the first compatible body, not a preferred body", async () => {
+test("pack query binds all compatible drawings and masks in SQL order", async () => {
     const rows = [
         sprite("01", "f"),
         sprite("02", "mf", 20),
@@ -90,7 +89,7 @@ test("pack query is parameterized and selects the first compatible body, not a p
     ]
     const database = selectionDatabase(rows)
     const result = await policy().selectAnimationPack(withRows(rows), state, database)
-    assert.deepEqual(result, [rows[1], rows[3], rows[4]], "keep the whole exact body pack, including its masks")
+    assert.deepEqual(result, rows.slice(1))
     assert.equal(database.calls.length, 1)
     assert.deepEqual(
         rows.map((row) => row.id),
@@ -99,17 +98,22 @@ test("pack query is parameterized and selects the first compatible body, not a p
     )
 })
 
-test("first compatible SQL row determines the pack even when a later body has more members", async () => {
-    const rows = [sprite("01", "m"), sprite("02", "mf", 20), sprite("03", "mf", 120)]
-    assert.deepEqual(await policy().selectAnimationPack(withRows(rows), state, selectionDatabase(rows)), [rows[0]])
+test("Crusader walk keeps the shared background and the selected foreground and masks", async () => {
+    const rows = [sprite("01", "mflp"), sprite("02", "ml", 20), sprite("03", "fp", 20), sprite("04", "mf", 10, 1)]
+    for (const body of "mflp") {
+        const result = await policy().selectAnimationPack(withRows(rows), { ...state, body }, selectionDatabase(rows, body))
+        const expected = [rows[0], rows["ml".includes(body) ? 1 : 2]]
+        if ("mf".includes(body)) expected.push(rows[3])
+        assert.deepEqual(result, expected)
+    }
 })
 
-test("body pack identity is exact, not another includes match or a normalized body string", async () => {
-    const rows = [sprite("01", "fm"), sprite("02", "mf", 20), sprite("03", "fm", 120, 1)]
-    assert.deepEqual(await policy().selectAnimationPack(withRows(rows), state, selectionDatabase(rows)), [
-        rows[0],
-        rows[2],
-    ])
+test("overlapping drawing layers across compatible groups remain conflicts", async () => {
+    const rows = [sprite("01", "fm"), sprite("02", "m"), sprite("03", "fm", 10, 1)]
+    const { selectAnimationPack, orderedComponents } = policy()
+    const pack = await selectAnimationPack(withRows(rows), state, selectionDatabase(rows))
+    assert.deepEqual(pack, rows)
+    assert.throws(() => orderedComponents(pack, state.animation), /Layer 10 conflict/)
 })
 
 test("selection uses injected SQL by default and returns [] for empty or incompatible results", async () => {
@@ -156,7 +160,7 @@ test("each documented single body code is accepted", async () => {
             async queryObjects(query, columns, parameters) {
                 assert.equal(query, packQuery(1))
                 assert.deepEqual(columns, spriteColumns)
-                assert.deepEqual(parameters, ["body/base", state.animation, body, "01"])
+                assert.deepEqual(parameters, ["body/base", state.animation, "01"])
                 return rows
             },
         }

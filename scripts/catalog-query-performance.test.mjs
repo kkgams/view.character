@@ -1,5 +1,5 @@
 const slotQuery =
-    'SELECT id, name, icon, (SELECT json_group_array(item) FROM "item-slots" WHERE slot = slots.id) AS requiredItems FROM slots ORDER BY "order", id'
+    'SELECT id, name, icon, (SELECT json_group_array(item) FROM "item-slots" WHERE slot = slots.id) AS requiredItems FROM slots WHERE EXISTS (SELECT 1 FROM items WHERE slot = slots.id) ORDER BY "order", id'
 
 import assert from "node:assert/strict"
 import test from "node:test"
@@ -29,47 +29,43 @@ function packDatabase(rows, transform = (result) => result) {
         async queryObjects(query, columns, parameters) {
             assert.deepEqual(columns, blobColumns)
             assert.ok(Array.isArray(parameters))
-            const ids = parameters.slice(3)
+            const ids = parameters.slice(2)
             assert.ok(ids.length > 0 && ids.length <= 256, "BLOB requests contain 1–256 explicit IDs")
             assert.equal(
                 query.replace(/,\s*/g, ", "),
                 "SELECT id, item, animation, layer, mask, body, data FROM sprites " +
-                    "WHERE item = ? AND animation = ? AND body = ? AND id IN (" +
+                    "WHERE item = ? AND animation = ? AND id IN (" +
                     ids.map(() => "?").join(", ") +
                     ") ORDER BY id",
                 "never scan every BLOB for an item/animation or infer a sprite ID prefix",
             )
-            assert.deepEqual(parameters.slice(0, 3), ["body/base", "walk", "mf"])
+            assert.deepEqual(parameters.slice(0, 2), ["body/base", "walk"])
             calls.push({ query, columns, parameters: [...parameters] })
             const matches = rows.filter(
-                (row) =>
-                    row.item === parameters[0] &&
-                    row.animation === parameters[1] &&
-                    row.body === parameters[2] &&
-                    ids.includes(row.id),
+                (row) => row.item === parameters[0] && row.animation === parameters[1] && ids.includes(row.id),
             )
             return transform(matches.map(withData))
         },
     }
 }
 
-test("pack BLOB query fetches only opaque IDs belonging to the first compatible exact metadata body", async () => {
+test("pack BLOB query fetches all and only opaque IDs compatible with the selected body", async () => {
     // IDs intentionally lie about both body and animation: only metadata has meaning.
     const rows = [
         metadata("00/unrelated.m", "f"),
         metadata("01/not-walk.f"),
-        metadata("02/tempting.m", "m"),
+        metadata("02/tempting.m", "m", 20),
         metadata("03/no-suffix", "mf", 120, 1),
-        metadata("04/another.mf", "fm"),
+        metadata("04/another.mf", "fm", 40),
         metadata("05/anything.f", "mf", 10),
     ]
     const database = packDatabase(rows)
     const result = await selectAnimationPack(selectedItem(rows), state, database)
-    const expected = [rows[1], rows[3], rows[5]]
+    const expected = rows.slice(1)
     assert.deepEqual(result, expected.map(withData))
     assert.deepEqual(
         database.calls.map((call) => call.parameters),
-        [["body/base", "walk", "mf", ...expected.map((row) => row.id)]],
+        [["body/base", "walk", ...expected.map((row) => row.id)]],
     )
 })
 
@@ -105,24 +101,30 @@ test("pack selection requires a sheets Map instead of falling back to an unbound
     assert.equal(queries, 0)
 })
 
-test("large exact-body packs use 256-ID chunks and retain SQL ID order across chunks", async () => {
-    const rows = Array.from({ length: 600 }, (_, index) => metadata(`opaque/${String(index).padStart(4, "0")}.f`))
-    // Other compatible bodies and incompatible rows must never enter the BLOB requests.
-    const all = rows.flatMap((row, index) => [row, metadata(`opaque/${String(index).padStart(4, "0")}.m`, "m")])
+test("mixed body groups use 256-ID chunks and retain SQL ID order across chunks", async () => {
+    const rows = Array.from({ length: 600 }, (_, index) =>
+        metadata(`opaque/${String(index).padStart(4, "0")}.f`, index % 2 ? "mf" : "m", index + 1),
+    )
+    const all = rows.flatMap((row, index) => [row, metadata(`opaque/${String(index).padStart(4, "0")}.m`, "f")])
     const database = packDatabase(all)
     assert.deepEqual(await selectAnimationPack(selectedItem(all), state, database), rows.map(withData))
     assert.deepEqual(
-        database.calls.map((call) => call.parameters.length - 3),
+        database.calls.map((call) => call.parameters.length - 2),
         [256, 256, 88],
     )
     assert.deepEqual(
-        database.calls.flatMap((call) => call.parameters.slice(3)),
+        database.calls.flatMap((call) => call.parameters.slice(2)),
         rows.map((row) => row.id),
     )
 })
 
 for (const [label, transform] of [
     ["missing row", (rows) => rows.slice(1)],
+    ["reordered rows", (rows) => rows.reverse()],
+    ...Object.entries({ item: "other", animation: "hurt", body: "fm", mask: 1, layer: 3 }).map(([field, value]) => [
+        `changed ${field}`,
+        (rows) => [{ ...rows[0], [field]: value }, ...rows.slice(1)],
+    ]),
     ["unexpected ID with unchanged count", (rows) => [{ ...rows[0], id: "unselected/opaque" }, ...rows.slice(1)]],
     ["duplicate ID with unchanged count", (rows) => [rows[0], rows[0]]],
     ["extra row", (rows) => [...rows, { ...rows[0], id: "unexpected/extra" }]],

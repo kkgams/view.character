@@ -1,5 +1,5 @@
 const slotQuery =
-    'SELECT id, name, icon, (SELECT json_group_array(item) FROM "item-slots" WHERE slot = slots.id) AS requiredItems FROM slots ORDER BY "order", id'
+    'SELECT id, name, icon, (SELECT json_group_array(item) FROM "item-slots" WHERE slot = slots.id) AS requiredItems FROM slots WHERE EXISTS (SELECT 1 FROM items WHERE slot = slots.id) ORDER BY "order", id'
 
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"

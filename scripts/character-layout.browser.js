@@ -272,14 +272,13 @@ export async function checkCharacterLayout() {
         await Promise.all(
             ["Game Icons", "Material Symbols Rounded"].map((family) => document.fonts.load(`32px "${family}"`)),
         )
-        const slots = await sql.queryObjects('SELECT id, name, icon FROM slots ORDER BY "order", id', [
-            "id",
-            "name",
-            "icon",
-        ])
+        const slots = await sql.queryObjects(
+            'SELECT id, name, icon FROM slots WHERE EXISTS (SELECT 1 FROM items WHERE slot = slots.id) ORDER BY "order", id',
+            ["id", "name", "icon"],
+        )
         assert(
             JSON.stringify(view.slots.map(({ id, name, icon }) => ({ id, name, icon }))) === JSON.stringify(slots),
-            "All slot metadata must match SQL order, without order-value assumptions",
+            "Populated slot metadata must match SQL order, without order-value assumptions",
         )
         assert(
             JSON.stringify(

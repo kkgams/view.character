@@ -100,9 +100,8 @@ export async function checkCharacterMotions() {
             ["id", "item", "animation", "layer", "mask", "body"],
             [body.id, "walk"],
         )
-        const first = rows.find((row) => row.body.includes(view.body))
-        assert(first, "Body-compatible SQL pack required")
-        const expected = rows.filter((row) => row.body === first.body)
+        const expected = rows.filter((row) => row.body.includes(view.body))
+        assert(expected.length, "Body-compatible SQL pack required")
         const key = view.packKey(body, animation),
             promise = view.packCache.get(key)
         assert(promise instanceof Promise, "Selected pack must cache a lazy Promise")
@@ -111,7 +110,7 @@ export async function checkCharacterMotions() {
             JSON.stringify(
                 pack.map(({ id, item, animation, layer, mask, body }) => ({ id, item, animation, layer, mask, body })),
             ) === JSON.stringify(expected),
-            "Pack must keep all rows with the first compatible exact body, in SQL id order",
+            "Pack must keep all rows compatible with the selected body, in SQL id order",
         )
         assert(
             pack.every((row) => row.image && row.data),

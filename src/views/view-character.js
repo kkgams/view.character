@@ -63,18 +63,17 @@ async function selectAnimationPack(item, characterState, database = sql) {
     assert(item.sheets instanceof Map, "selected item requires catalog sprite metadata")
     const metadata = item.sheets.get(characterState.animation)
     if (metadata === undefined) return []
-    const first = metadata.find((row) => row.body.includes(characterState.body))
-    if (first === undefined) return []
-    const pack = metadata.filter((row) => row.body === first.body),
+    const pack = metadata.filter((row) => row.body.includes(characterState.body)),
         result = []
-    // Exact, opaque primary keys avoid rescanning the entire sprite table for
-    // every equipped item. Body policy still follows metadata's SQL id order.
+    // Layers and masks can have different body groups. Keep metadata's SQL ID
+    // order across groups and verify each opaque key against its own record.
     for (let offset = 0; offset < pack.length; offset += 256) {
-        const ids = pack.slice(offset, offset + 256).map((row) => row.id)
+        const page = pack.slice(offset, offset + 256)
+        const ids = page.map((row) => row.id)
         const rows = await database.queryObjects(
-            `SELECT id, item, animation, layer, mask, body, data FROM sprites WHERE item = ? AND animation = ? AND body = ? AND id IN (${ids.map(() => "?").join(", ")}) ORDER BY id`,
+            `SELECT id, item, animation, layer, mask, body, data FROM sprites WHERE item = ? AND animation = ? AND id IN (${ids.map(() => "?").join(", ")}) ORDER BY id`,
             ["id", "item", "animation", "layer", "mask", "body", "data"],
-            [item.id, characterState.animation, first.body, ...ids],
+            [item.id, characterState.animation, ...ids],
         )
         assert(
             rows.length === ids.length &&
@@ -83,7 +82,9 @@ async function selectAnimationPack(item, characterState, database = sql) {
                         row.id === ids[index] &&
                         row.item === item.id &&
                         row.animation === characterState.animation &&
-                        row.body === first.body,
+                        row.body === page[index].body &&
+                        row.layer === page[index].layer &&
+                        row.mask === page[index].mask,
                 ),
             "selected sprite pack changed; reload catalog",
         )
@@ -389,7 +390,7 @@ async function pagedMetadata(sql, table, columns, field, value, isCurrent) {
 }
 async function loadCatalog(sql) {
     const slotRows = await sql.queryObjects(
-        'SELECT id, name, icon, (SELECT json_group_array(item) FROM "item-slots" WHERE slot = slots.id) AS requiredItems FROM slots ORDER BY "order", id',
+        'SELECT id, name, icon, (SELECT json_group_array(item) FROM "item-slots" WHERE slot = slots.id) AS requiredItems FROM slots WHERE EXISTS (SELECT 1 FROM items WHERE slot = slots.id) ORDER BY "order", id',
         ["id", "name", "icon", "requiredItems"],
     )
     assert(Array.isArray(slotRows), "slots: expected rows")
@@ -457,7 +458,8 @@ async function loadInventory(sql, slot, isCurrent = () => true) {
     return [...items.values()]
 }
 async function loadInventorySupport(sql, slot, state, ids, isCurrent = () => true) {
-    text(state.animation, "inventory animation")
+    // With no playback animation selected, Randomize accepts any drawing.
+    if (state.animation !== null) text(state.animation, "inventory animation")
     assert(typeof state.body === "string" && /^[mftclp]$/.test(state.body), "inventory body must be one body code")
     assert(Array.isArray(ids) && ids.length > 0 && ids.length <= 10, "inventory support needs 1–10 item IDs")
     for (const id of ids) text(id, "inventory support item ID")
@@ -465,13 +467,14 @@ async function loadInventorySupport(sql, slot, state, ids, isCurrent = () => tru
     if (!isCurrent()) return null
     const placeholders = ids.map(() => "?").join(", ")
     const matchBody = slot !== BODY_SLOT_ID
+    const matchAnimation = state.animation !== null
     // The body selector offers all shapes; other slots match the current shape.
     // Restrict both sides to this batch; never scan separately for each item or
     // fetch a sprite row/BLOB just to determine drawing availability.
     const rows = await sql.queryObjects(
-        `SELECT i.id, COALESCE(support.supported, 0) AS supported, support.item IS NOT NULL AS hasAnimation FROM items i LEFT JOIN (SELECT item, MAX(${matchBody ? "instr(body, ?) > 0" : "1"}) AS supported FROM sprites WHERE animation = ? AND mask = 0 AND item IN (${placeholders}) GROUP BY item) support ON support.item = i.id WHERE i.slot = ? AND i.id IN (${placeholders}) ORDER BY i.id`,
+        `SELECT i.id, COALESCE(support.supported, 0) AS supported, support.item IS NOT NULL AS hasAnimation FROM items i LEFT JOIN (SELECT item, MAX(${matchBody ? "instr(body, ?) > 0" : "1"}) AS supported FROM sprites WHERE ${matchAnimation ? "animation = ? AND " : ""}mask = 0 AND item IN (${placeholders}) GROUP BY item) support ON support.item = i.id WHERE i.slot = ? AND i.id IN (${placeholders}) ORDER BY i.id`,
         ["id", "supported", "hasAnimation"],
-        [...(matchBody ? [state.body] : []), state.animation, ...ids, slot, ...ids],
+        [...(matchBody ? [state.body] : []), ...(matchAnimation ? [state.animation] : []), ...ids, slot, ...ids],
     )
     if (!isCurrent()) return null
     assert(Array.isArray(rows) && rows.length === ids.length, "inventory support items changed; reload catalog")
@@ -514,6 +517,26 @@ async function loadSpriteMetadata(sql, item, animations, isCurrent = () => true)
         sheets.get(row.animation).push({ ...row, slot: item.slot })
     }
     return sheets
+}
+function bodyType(item) {
+    assert(item.sheets instanceof Map, `${item.id}: body item requires sprite metadata`)
+    const types = new Set([...item.sheets.values()].flat().map((row) => row.body))
+    assert(types.size === 1, `${item.id}: body item must define exactly one body type`)
+    const [body] = types
+    assert(typeof body === "string" && /^[mftclp]$/.test(body), `${item.id}: body item must define one body code`)
+    return body
+}
+function drawingStatus(item, animation, body) {
+    assert(item.sheets instanceof Map, `missing sprite metadata state: ${item.id}`)
+    const components = animation === null ? [...item.sheets.values()].flat() : item.sheets.get(animation)
+    if (components === undefined || !components.some((component) => component.mask === 0)) return "missing-animation"
+    if (animation !== null && components.some((row) => row.geometryMismatch && row.body.includes(body)))
+        return "geometry-mismatch"
+    return components.some(
+        (component) => component.mask === 0 && (item.slot === BODY_SLOT_ID || component.body.includes(body)),
+    )
+        ? "supported"
+        : "body-mismatch"
 }
 // One pump per View: mounted equipment wins over current inventory, then explicit
 // colored() callers. Replacing one group's demand never cancels the other group.
@@ -765,6 +788,12 @@ function pixelsForImage(image, paletteColors) {
     })
     return pixels
 }
+function fitsSheet(image, animation) {
+    return (
+        image.width === animation.frame_width * animation.frame_count &&
+        image.height === animation.frame_height * animation.directions.length
+    )
+}
 function composeFrame(components, animation, direction, column, paletteForItem) {
     validateAnimation(animation)
     const code = { north: "N", east: "E", south: "S", west: "W" }[direction]
@@ -778,10 +807,7 @@ function composeFrame(components, animation, direction, column, paletteForItem) 
         height = animation.frame_height
     for (const c of ordered) {
         assert(c.animation === animation.id, "component animation mismatch")
-        assert(
-            c.image.width === width * animation.frame_count && c.image.height === height * animation.directions.length,
-            `${c.id}: component geometry mismatch`,
-        )
+        assert(fitsSheet(c.image, animation), `${c.id}: component geometry mismatch`)
         if (c.mask) continue
         assert(paletteForItem.has(c.item), `missing palette selection for ${c.item}`)
         const pixels = sourcePixels(c.image, paletteForItem.get(c.item))
@@ -1165,9 +1191,9 @@ export class ViewCharacter extends ViewCanvasBase {
         }
         return this.slots.filter((slot) => visible.has(slot.id))
     }
-    activeParts() {
-        return this.visibleSlots()
-            .map(({ id }) => this.parts[id])
+    activeParts(parts = this.parts) {
+        return this.visibleSlots(parts)
+            .map(({ id }) => parts[id])
             .filter((id) => id !== null)
     }
     equipmentGroups(parts = this.parts) {
@@ -1236,19 +1262,13 @@ export class ViewCharacter extends ViewCanvasBase {
             )
             return null // A later compatibility batch has not reached this item.
         }
-        assert(item.sheets instanceof Map, `missing sprite metadata state: ${item.id}`)
-        const components = item.sheets.get(motion.id)
-        if (components === undefined || !components.some((component) => component.mask === 0))
-            return "missing-animation"
-        return components.some(
-            (component) => component.mask === 0 && (item.slot === BODY_SLOT_ID || component.body.includes(this.body)),
-        )
-            ? "supported"
-            : "body-mismatch"
+        return drawingStatus(item, motion.id, this.body)
     }
     itemMotionDetails(status, motion) {
         if (status === "missing-animation")
             return `No source frames for ${motion.name} (${this.direction}); omitted from preview`
+        if (status === "geometry-mismatch")
+            return `${motion.name} sheet dimensions do not match the animation; omitted from preview`
         if (status === "body-mismatch")
             return `${motion.name} does not fit current body type (${this.body}); omitted from preview`
         return ""
@@ -1261,14 +1281,18 @@ export class ViewCharacter extends ViewCanvasBase {
     }
     motionAvailability(motion = this.currentMotion()) {
         if (motion === null) return { available: false, reason: "No animation selected." }
-        const missing = [],
-            supported = []
+        // Resolve dependencies again with only drawable owners. The parent
+        // chosen for board placement need not be the one supporting this motion.
+        const parts = { ...this.parts },
+            known = []
         for (const id of this.activeParts()) {
             const item = this.item(id)
             const support = this.itemSupportsMotion(item, motion)
-            if (support === true) supported.push(id)
-            else if (support === false) missing.push(item.name)
+            if (support !== true) parts[item.slot] = null
+            if (support !== null) known.push(item)
         }
+        const supported = this.activeParts(parts)
+        const missing = known.filter((item) => !supported.includes(item.id)).map((item) => item.name)
         return {
             available: supported.length > 0,
             sheetId: motion.id,
@@ -1376,7 +1400,7 @@ export class ViewCharacter extends ViewCanvasBase {
             (this.currentMotion() === null || this.inventorySupportComplete.has(this.supportKey(slot)))
         )
     }
-    async queryInventorySupportBatch(slot, state, ids, isCurrent) {
+    async queryInventorySupportBatch(slot, state, ids, isCurrent, forPicker = true) {
         // Preserve this queue across Reset: an unabortable old SQL request must
         // settle before another compatibility request may enter the transport.
         assert(this.inventorySupportQueue instanceof Promise, "inventory support queue required")
@@ -1387,6 +1411,8 @@ export class ViewCharacter extends ViewCanvasBase {
         })
         try {
             await previous
+            // Randomize has no picker cells or icons to publish before probing.
+            if (!forPicker) return await loadInventorySupport(sql, slot, state, ids, isCurrent)
             while (isCurrent()) {
                 if (!(await this.iconScheduler.whenGroupReady("inventory"))) {
                     if (!isCurrent() || this.iconScheduler.failed || this.iconScheduler.stopped) return null
@@ -1568,14 +1594,7 @@ export class ViewCharacter extends ViewCanvasBase {
         if (this.previewRequest !== request || !this.isConnected) return
         const bodyItem = selected.find((item) => item.slot === BODY_SLOT_ID)
         if (bodyItem !== undefined) {
-            assert(bodyItem.sheets instanceof Map, `${bodyItem.id}: body item requires sprite metadata`)
-            const types = new Set([...bodyItem.sheets.values()].flat().map((row) => row.body))
-            assert(types.size === 1, `${bodyItem.id}: body item must define exactly one body type`)
-            const [body] = types
-            assert(
-                typeof body === "string" && /^[mftclp]$/.test(body),
-                `${bodyItem.id}: body item must define one body code`,
-            )
+            const body = bodyType(bodyItem)
             if (this.body !== body) {
                 this.body = body
                 this.updateMotionCells()
@@ -1590,7 +1609,7 @@ export class ViewCharacter extends ViewCanvasBase {
     async prepareMotionPacks(motion) {
         const state = { animation: motion.id, body: this.body }
         await Promise.all(
-            this.motionAvailability(motion).supported.map((id) => {
+            this.motionAvailability(motion).supported.map(async (id) => {
                 const item = this.item(id),
                     key = this.packKey(item, motion)
                 if (!this.packCache.has(key))
@@ -1607,7 +1626,16 @@ export class ViewCharacter extends ViewCanvasBase {
                             )
                         })(),
                     )
-                return this.packCache.get(key)
+                // Geometry is only known after lazy decoding. Mark the exact source
+                // row, so the entire matching pack and its dependents are omitted
+                // without disabling other shapes/motions or guessing frame layout.
+                const pack = await this.packCache.get(key)
+                for (const component of pack) {
+                    if (fitsSheet(component.image, motion)) continue
+                    const row = item.sheets.get(motion.id).find((row) => row.id === component.id)
+                    assert(row, `${component.id}: missing component metadata`)
+                    row.geometryMismatch = true
+                }
             }),
         )
     }
@@ -1751,6 +1779,7 @@ export class ViewCharacter extends ViewCanvasBase {
         animationSelect.disabled = this.animations.length === 0
         animationSelect.value = this.selectedAnimation === null ? "" : `animation:${this.selectedAnimation}`
         animationSelect.addEventListener("change", () => {
+            this.randomizeRequest = null
             const value = animationSelect.value
             if (value === "") this.selectedAnimation = null
             else {
@@ -1822,6 +1851,7 @@ export class ViewCharacter extends ViewCanvasBase {
         this.update()
     }
     selectSlot(slot) {
+        this.randomizeRequest = null
         this.slotRecord(slot)
         assert(
             this.visibleSlots().some(({ id }) => id === slot),
@@ -1860,42 +1890,78 @@ export class ViewCharacter extends ViewCanvasBase {
                 }
             })
     }
+    async randomItem(slot, state, isCurrent) {
+        const choices = [...this.inventories.get(slot)]
+        const key = this.supportKey(slot, state.animation, state.body)
+        if (!this.inventorySupport.has(key)) this.inventorySupport.set(key, new Map())
+        const support = this.inventorySupport.get(key)
+        // Sample without replacement. Stop at the first successful batch rather
+        // than loading every item's metadata, icons or even compatibility flags.
+        while (choices.length && isCurrent()) {
+            const batch = []
+            while (choices.length && batch.length < 10) {
+                const index = Math.floor(Math.random() * choices.length)
+                const item = choices[index]
+                choices[index] = choices.at(-1)
+                choices.pop()
+                batch.push(item)
+                if (item.sheets !== null) support.set(item.id, drawingStatus(item, state.animation, state.body))
+                if (support.get(item.id) === "supported") break
+            }
+            const ids = batch.map((item) => item.id).filter((id) => !support.has(id))
+            if (ids.length) {
+                const flags = await this.queryInventorySupportBatch(slot, state, ids, isCurrent, false)
+                if (!isCurrent() || flags === null) return null
+                for (const [id, status] of flags) support.set(id, status)
+            }
+            const choice = batch.find((item) => support.get(item.id) === "supported")
+            if (choice) return choice
+        }
+        return null
+    }
     async randomize() {
         const generation = this.iconScheduler.generation
         const request = {}
         this.randomizeRequest = request
+        const state = { animation: this.selectedAnimation, body: this.body }
+        const isCurrent = () =>
+            this.isConnected &&
+            generation === this.iconScheduler.generation &&
+            this.randomizeRequest === request &&
+            this.selectedAnimation === state.animation
         try {
             const previous = this.equipmentGroups(),
                 visited = new Set()
-            const parts = { ...this.parts },
-                colors = { ...this.colors }
+            // Old, retained children must neither unlock slots nor survive a reroll.
+            const parts = Object.fromEntries(this.slots.map(({ id }) => [id, null])),
+                colors = {}
             while (true) {
                 const pending = this.visibleSlots(parts).filter(({ id }) => !visited.has(id))
                 if (!pending.length) break
                 const ready = await Promise.all(pending.map(({ id }) => this.ensureInventory(id)))
-                if (
-                    ready.includes(false) ||
-                    generation !== this.iconScheduler.generation ||
-                    !this.isConnected ||
-                    this.randomizeRequest !== request
-                )
-                    return
+                if (ready.includes(false) || !isCurrent()) return
+                // Choose the shape before checking other slots, regardless of board order.
+                pending.sort((a, b) => Number(b.id === BODY_SLOT_ID) - Number(a.id === BODY_SLOT_ID))
                 for (const { id: slot } of pending) {
                     visited.add(slot)
-                    if (!this.visibleSlots(parts).some(({ id }) => id === slot)) continue
-                    const choices = this.inventories.get(slot)
-                    parts[slot] = choices.length ? choices[Math.floor(Math.random() * choices.length)].id : null
-                    if (choices.length) colors[slot] = this.item(parts[slot]).palette
-                    else delete colors[slot]
+                    const item = await this.randomItem(slot, state, isCurrent)
+                    if (!isCurrent()) return
+                    if (item === null) continue
+                    if (slot === BODY_SLOT_ID) {
+                        if (!(await this.ensureItemMetadata(item)) || !isCurrent()) return
+                        state.body = bodyType(item)
+                    }
+                    parts[slot] = item.id
+                    colors[slot] = item.palette
                 }
             }
+            this.body = state.body
             this.parts = parts
             this.colors = colors
             this.syncSlotVisibility(previous)
             this.render()
         } catch (error) {
-            if (generation === this.iconScheduler.generation && this.isConnected && this.randomizeRequest === request)
-                this.reportCatalogFailure(error)
+            if (isCurrent()) this.reportCatalogFailure(error)
         }
     }
     reportCatalogFailure(error) {
@@ -2003,7 +2069,7 @@ export class ViewCharacter extends ViewCanvasBase {
               : `Equip ${item.name}`
         const conflict = Boolean(cell.dataset.layerConflict)
         cell.classList.toggle("warning", status === "missing-animation" && !conflict)
-        cell.classList.toggle("danger", conflict || status === "body-mismatch")
+        cell.classList.toggle("danger", conflict || status === "body-mismatch" || status === "geometry-mismatch")
         const issue = this.itemMotionDetails(status, motion)
         const details = issue ? `${name} · ${issue}` : name
         cell.setAttribute(
@@ -2343,8 +2409,18 @@ export class ViewCharacter extends ViewCanvasBase {
         if (this.previewMode === "spritesheet") {
             this.playing = false
             this.syncCanvasPlayback()
+            const mismatches = []
+            for (const motion of this.previewMotions())
+                for (const id of this.activeParts()) {
+                    const item = this.item(id)
+                    if (this.itemMotionStatus(item, motion) === "geometry-mismatch")
+                        mismatches.push(`${item.name} (${motion.name})`)
+                }
+            const warning = mismatches.length
+                ? ` Omitted for incompatible sheet dimensions: ${mismatches.join(", ")}.`
+                : ""
             this.required('[data-element="animation-status"]').textContent = this.selectedSheets.size
-                ? `${this.selectedSheets.size} spritesheet(s) selected · all source frames and directions.`
+                ? `${this.selectedSheets.size} spritesheet(s) selected · all source frames and directions.${warning}`
                 : "Select animations to render."
             this.updateStatus()
             return
@@ -2473,6 +2549,7 @@ export class ViewCharacter extends ViewCanvasBase {
                     this.compatiblePalettes(this.paletteItem(slot)).some((palette) => palette.id === select.value),
                     "incompatible palette selection",
                 )
+                this.randomizeRequest = null
                 this.colors[slot] = select.value
                 this.updatePalettes(slot)
                 void this.updatePreview()
@@ -2531,7 +2608,8 @@ export class ViewCharacter extends ViewCanvasBase {
         this.closeTip()
         this.updatePalettePanel()
         this.updateBoard()
-        if (Object.values(this.parts).some((id) => id !== null)) void this.updatePreview()
+        if (this.previewRequest !== null || Object.values(this.parts).some((id) => id !== null))
+            void this.updatePreview()
         else void this.renderPreview(new Map())
         this.updatePicker()
         if (this.selectedSlot !== null && !this.inventoryReady(this.selectedSlot)) void this.refreshInventorySupport()

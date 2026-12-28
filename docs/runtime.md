@@ -49,6 +49,9 @@ The single deployable file is `src/views/view-character.js`, using only Host-own
 the database or patches the Host at runtime. SQL result order is authoritative; slots use
 `ORDER BY "order", id` with no order-value validation.
 
+The slots query excludes empty inventories with
+`WHERE EXISTS (SELECT 1 FROM items WHERE slot = slots.id)`. This does not filter
+slots by animation or body, and does not fetch any item records or icons.
 Slots referenced by SQLite `"item-slots" (item, slot)` are conditional: show them
 only while at least one linked item is equipped in a visible slot. Unreferenced
 slots are always visible. Resolve nested dependencies from those unconditional
@@ -61,8 +64,26 @@ composition, pack loading and availability until it reappears. If the active slo
 becomes hidden, clear its picker and cancel queued compatibility work. Ordinary
 item activation keeps inventory nodes, focus and search; rebuild the equipment
 board only when visibility or parent placement changes. Clear and Reset remove even hidden equipment.
-Randomize demands visible inventories, following newly unlocked slots without
-loading inaccessible ones. No additional View-local CSS is introduced.
+
+For each playback animation or selected sheet, resolve the same dependencies
+again using only equipped items with a compatible drawing for that motion and
+body. A child needs at least one reachable, supported parent, not necessarily
+its parent on the board. Omit unsupported chains from sprite BLOB requests and
+composition without removing equipment or changing colors. The board and
+inventory compatibility hints remain based on equipment and individual item
+support respectively.
+
+Randomize starts from empty slots and follows only newly unlocked branches. It
+chooses a body with a drawing for the selected playback animation first, keeping
+the current shape if none is available. It then chooses only parts that fit the
+shape and motion, leaving unavailable slots empty. Spritesheet mode uses the last
+playback selection; with no animation selected, any compatible drawing qualifies.
+Randomize checks sampled inventory IDs in batches of at most ten, reuses cached
+support and loads the chosen body's metadata to determine shape. It doesn't
+request candidate images, so a first decode can still reveal incompatible sheet
+dimensions. A completed roll replaces equipment and default palette
+selections together; a new roll, manual selection, Clear, Reset or disconnect
+cancels pending changes.
 
 Related equipment slots form horizontal groups with their parent instead of
 occupying root rows. Unconditional slots keep their two outer columns and row
@@ -141,16 +162,27 @@ No schema/data writes, producer indexes, FS access or source fallback are added.
 The current slot/item-filtered metadata queries may scan; native selection performance
 under this demand-loading policy remains unverified.
 
-`selectAnimationPack(item, state, database = sql)` selects from SQL-ordered cached
-`item.sheets` metadata: first body compatible with `state.body`, then every
-drawing/mask row with that exact body value. It fetches raw sprite BLOB rows by
-bound exact opaque primary-key IDs, using
-`WHERE item = ? AND animation = ? AND body = ? AND id IN (...) ORDER BY id`
-in chunks of at most 256 IDs. Missing or changed returned pack IDs fail loudly
-and require Reset. `DEFAULT_BODY_TYPE = "m"` initializes character body. Equipping an item in
+`selectAnimationPack(item, state, database = sql)` selects every drawing and
+mask in the animation whose `body` contains the selected body code. Layers may
+use different body groups: for `m`, both an `mflp` background and an `ml`
+foreground belong to the pack, but an `fp` foreground does not. Keep the SQL ID
+order from `item.sheets` across groups; never parse sprite ID suffixes. Fetch
+BLOBs by bound opaque keys in batches of at most 256 IDs using
+`WHERE item = ? AND animation = ? AND id IN (...) ORDER BY id`. Verify each
+returned ID, item, animation, exact body group, layer and mask against the cached
+metadata. Missing, changed, extra or reordered rows fail and require Reset.
+
+Sheet dimensions are known only after decoding the selected BLOBs. If any
+matching component has the wrong dimensions, omit the **whole item** for that
+body and animation, then resolve dependent items again. Equipment stays selected.
+The cell reports incompatible dimensions and spritesheet status lists affected
+choices. Do not crop, stretch, pad or infer a new frame layout. Malformed images
+and duplicate drawing layers still fail rendering.
+
+`DEFAULT_BODY_TYPE = "m"` initializes character body. Equipping an item in
 `BODY_SLOT_ID = "body"` sets `this.body` from its sprite metadata after loading;
-assert exactly one valid body code across all its animations. Never parse sprite
-ID suffixes. This first step leaves unequipping/Clear body-mode behavior unchanged
+assert exactly one valid body code across all its animations. Unequipping or
+clearing slots leaves the body mode unchanged
 (the last mode remains until Reset).
 Availability checks for `BODY_SLOT_ID` require a drawing for the selected animation
 but ignore the current character body, both in batched SQL and loaded metadata.

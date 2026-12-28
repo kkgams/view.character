@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { DatabaseSync } from "node:sqlite"
 import { evaluateView } from "./character-view-test.mjs"
 
 function deferred() {
@@ -32,6 +33,109 @@ for (const action of ["clear", "equip"])
         assert.deepEqual(failures, [])
         assert.equal(view.parts.body, action === "clear" ? null : item.id)
     })
+
+test("Randomize uses lazy drawing flags for the chosen shape and follows only newly supported parents", async (t) => {
+    const db = new DatabaseSync(":memory:")
+    t.after(() => db.close())
+    db.exec(`CREATE TABLE items (id TEXT, slot TEXT, name TEXT DEFAULT 'Part', palette TEXT DEFAULT 'skin', category TEXT);
+        CREATE TABLE sprites (id TEXT, item TEXT, animation TEXT, body TEXT, mask INTEGER, layer INTEGER DEFAULT 1);
+        INSERT INTO items (id, slot) VALUES ('body/a','body'), ('body/b','body'), ('hair/a','hair'), ('hair/b','hair'),
+            ('chain/a','chain'), ('pendant/a','pendant'), ('bow/a','bow');
+        INSERT INTO sprites (id, item, animation, body, mask) VALUES
+            ('1','body/a','idle','m',0), ('2','body/b','walk','f',0),
+            ('3','hair/a','walk','m',0), ('4','hair/b','walk','mf',0),
+            ('5','chain/a','walk','f',1), ('6','chain/a','idle','f',0),
+            ('7','pendant/a','walk','f',0), ('8','bow/a','walk','f',0);`)
+    const calls = []
+    const view = fixture(async (query, columns, params) => {
+        calls.push({ query, columns, params })
+        return db.prepare(query).all(...params)
+    })
+    const slot = (id, requiredItems = []) => ({ id, name: id, icon: "person", requiredItems })
+    view.loadSlots([slot("hair"), slot("body"), slot("chain"), slot("pendant", ["chain/a"]), slot("bow", ["hair/b"])])
+    view.parts = { hair: null, body: null, chain: "chain/a", pendant: "pendant/a", bow: null }
+    view.colors = { chain: "custom", pendant: "custom" }
+    view.animations.push({ id: "idle", name: "Idle" })
+    view.previewMode = "spritesheet"
+    view.selectedSheets = new Set(["idle"])
+    view.updateBoard = () => {}
+    view.reportCatalogFailure = assert.fail
+    await view.randomize()
+    assert.equal(view.body, "f")
+    assert.deepEqual(view.parts, { hair: "hair/b", body: "body/b", chain: null, pendant: null, bow: "bow/a" })
+    assert.deepEqual(view.colors, { hair: "skin", body: "skin", bow: "skin" })
+    assert.equal(view.inventories.has("pendant"), false)
+    assert.deepEqual(calls.filter(({ query }) => query.startsWith("SELECT id, item")).map(({ params }) => params), [
+        ["body/b"],
+    ])
+    assert.ok(calls.every(({ columns }) => !columns.includes("icon") && !columns.includes("data")))
+    assert.equal(view.item("hair/b").sheets, null)
+    view.selectedAnimation = "idle"
+    await view.randomize()
+    assert.equal(view.body, "m")
+    assert.deepEqual(view.parts, { hair: null, body: "body/a", chain: null, pendant: null, bow: null })
+    view.selectedAnimation = null
+    view.inventories.set("body", [])
+    await view.randomize()
+    assert.equal(view.body, "m")
+    assert.ok(["hair/a", "hair/b"].includes(view.parts.hair))
+    assert.equal(view.parts.chain, null)
+})
+
+test("Randomize exhausts unsupported batches once, retains shape and reuses cached flags", async () => {
+    const requested = []
+    const view = fixture(async (_query, columns, params) => {
+        assert.deepEqual(columns, ["id", "supported", "hasAnimation"])
+        const ids = params.slice(1, params.indexOf("body"))
+        requested.push(...ids)
+        return ids.map((id) => ({ id, supported: 0, hasAnimation: 0 }))
+    })
+    const bodies = Array.from({ length: 15 }, (_, i) => addItem(view, itemRow("body", `part-${i}`)))
+    view.body = "f"
+    view.inventories.set("body", bodies)
+    const hair = addItem(view, itemRow("hair"))
+    hair.sheets = new Map([["walk", [{ body: "f", mask: 0 }]]])
+    view.inventories.set("hair", [hair])
+    view.reportCatalogFailure = assert.fail
+    await view.randomize()
+    await view.randomize()
+    assert.deepEqual(requested.sort(), bodies.map((item) => item.id).sort())
+    assert.equal(view.body, "f")
+    assert.deepEqual(view.parts, { body: null, hair: hair.id })
+})
+
+for (const change of ["equip", "animation", "reset", "disconnect"]) {
+    test(`Randomize cancels during a compatibility batch on ${change}`, async () => {
+        const gate = deferred(), calls = []
+        const view = fixture(async (query, columns, params) => {
+            calls.push({ query, columns, params })
+            return gate.promise
+        })
+        const inventory = Array.from({ length: 15 }, (_, i) => addItem(view, itemRow("body", `part-${i}`)))
+        view.inventories.set("body", inventory)
+        view.inventories.set("hair", [])
+        view.reportCatalogFailure = view.render = assert.fail
+        const pending = view.randomize()
+        await flush()
+        assert.equal(calls.length, 1)
+        assert.deepEqual(calls[0].columns, ["id", "supported", "hasAnimation"])
+        const ids = calls[0].params.slice(1, 11)
+        assert.equal(new Set(ids).size, 10)
+        if (change === "equip") {
+            selectionShell(view)
+            view.selectedSlot = "body"
+            view.updatePreview = () => {}
+            view.selectItem(inventory[0].id)
+        } else if (change === "animation") view.selectedAnimation = null
+        else if (change === "reset") view.iconScheduler.invalidate(true)
+        else view.isConnected = false
+        gate.resolve(ids.map((id) => ({ id, supported: 0, hasAnimation: 0 })))
+        await pending
+        assert.equal(calls.length, 1)
+        assert.equal(view.parts.body, change === "equip" ? inventory[0].id : null)
+        assert.equal(view.inventorySupport.get(view.supportKey("body", "walk")).size, 0)
+    })
+}
 
 for (const cancellation of ["Reset", "disconnect"]) {
     for (const demand of ["inventory", "metadata", "palettes"]) {
@@ -151,6 +255,7 @@ function fixture(queryObjects) {
     const view = Object.create(ViewCharacter.prototype)
     view.initializeCatalogCaches()
     view.initializeIcons()
+    view.inventorySupportQueue = Promise.resolve()
     view.loadSlots(["body", "hair"].map((id) => ({ id, name: id, icon: "person", requiredItems: [] })))
     view.animations = [{ id: "walk", name: "Walk", sequence: [0] }]
     view.resetState()

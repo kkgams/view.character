@@ -105,18 +105,16 @@ export async function checkCharacterPerformance() {
             "slot",
             "count",
         ])
-        const inventories = view.slots.map(({ id }) => ({
-            slot: id,
-            count: counts.find((row) => row.slot === id)?.count || 0,
-        }))
+        view.parts = Object.fromEntries(view.slots.map((slot) => [slot.id, null]))
+        view.parts[item.slot] = item.id
+        const inventories = view
+            .visibleSlots()
+            .filter(({ id }) => id !== bodySlot.id)
+            .map(({ id }) => ({ slot: id, count: counts.find((row) => row.slot === id).count }))
         const largest = inventories.reduce((best, entry) => (entry.count > best.count ? entry : best))
         assert(await view.ensureInventory(largest.slot), "Largest fixture inventory must load explicitly")
         largest.items = view.inventories.get(largest.slot)
-        const empty = inventories.find((entry) => entry.count === 0)
-        if (empty !== undefined)
-            assert(await view.ensureInventory(empty.slot), "Empty fixture inventory must load explicitly")
-        view.parts = Object.fromEntries(view.slots.map((slot) => [slot.id, null]))
-        view.parts[item.slot] = item.id
+        const other = inventories.find((entry) => entry.slot !== largest.slot)
         view.colors[item.slot] = item.palette
         view.selectedAnimation = "walk"
         if (view.selectedSlot !== null) {
@@ -140,12 +138,12 @@ export async function checkCharacterPerformance() {
             playing = view.playing
         sql.queryObjects = async function (query, columns, parameters) {
             if (
-                /^SELECT id, name, slot, palette FROM items WHERE slot = \? (?:AND id > \? )?ORDER BY id LIMIT 512$/.test(
+                /^SELECT id, name, slot, palette, category FROM items WHERE slot = \? (?:AND id > \? )?ORDER BY id LIMIT 512$/.test(
                     query,
                 )
             ) {
                 assert(
-                    columns.join(",") === "id,name,slot,palette" && parameters.length >= 1 && parameters.length <= 2,
+                    columns.join(",") === "id,name,slot,palette,category" && parameters.length >= 1 && parameters.length <= 2,
                     "Inventory demand must use scoped metadata pages",
                 )
                 metadataQueries.push({ query, parameters: [...parameters] })
@@ -227,7 +225,7 @@ export async function checkCharacterPerformance() {
                 active--
             }
         }
-        for (const { id } of view.slots.slice(0, 4)) {
+        for (const { slot: id } of inventories.slice(0, 4)) {
             const start = performance.now()
             const loading = view.selectSlot(id)
             clicks.push({ slot: id, durationMs: performance.now() - start })
@@ -242,13 +240,7 @@ export async function checkCharacterPerformance() {
                 preview() === originalPreview && view.playing === playing,
                 "Slot activation must retain preview and playback",
             )
-            const inventory = [...view.items.values()].filter((item) => item.slot === id)
-            if (!inventory.length)
-                assert(
-                    view.required('[data-element="empty"]').textContent ===
-                        `No catalog items for ${view.slotRecord(id).name}.`,
-                    "Empty slot needs an explicit catalog message",
-                )
+            assert(view.inventories.get(id).length > 0, "Empty slots must not appear on the board")
         }
         assert(writes.length === 0, "Slot activation must not recompose the character")
         largestIDs = new Set(largest.items.map((item) => item.id))
@@ -311,19 +303,19 @@ export async function checkCharacterPerformance() {
         assert(progressiveChecks > 0 && peak === 1, "Icons must publish in sequential batches, not one bulk request")
         assert(writes.length === 0 && preview() === originalPreview, "Icon loading must not recompose the character")
         previousBatch = []
-        // Warm support for the empty destination too: metadata alone is insufficient.
-        if (empty !== undefined) {
-            await view.selectSlot(empty.slot)
+        // Warm support for the other destination too: metadata alone is insufficient.
+        if (other !== undefined) {
+            await view.selectSlot(other.slot)
             await view.refreshInventorySupport()
-            assert(view.inventoryReady(empty.slot), "Cached revisit needs destination support")
+            assert(view.inventoryReady(other.slot), "Cached revisit needs destination support")
             await view.selectSlot(largest.slot)
             await view.refreshInventorySupport()
         }
         const cachedQueries = iconQueries.length,
             cachedMetadataQueries = metadataQueries.length,
             cachedSupportQueries = supportQueries.length
-        if (empty !== undefined) {
-            await view.selectSlot(empty.slot)
+        if (other !== undefined) {
+            await view.selectSlot(other.slot)
             await view.selectSlot(largest.slot)
         }
         await view.selectSlot(largest.slot)
@@ -339,10 +331,7 @@ export async function checkCharacterPerformance() {
         assert(view.body === "m", "Equip probe requires the current male body policy")
         const drawingLayers = (candidate) => {
             const rows = candidate.sheets.get(view.currentMotion().id) || []
-            const first = rows.find((row) => row.body.includes(view.body))
-            return first === undefined
-                ? null
-                : rows.filter((row) => row.body === first.body && !row.mask).map((row) => row.layer)
+            return rows.filter((row) => row.body.includes(view.body) && !row.mask).map((row) => row.layer)
         }
         const bodyLayers = new Set(drawingLayers(item))
         const candidates = await sql.queryObjects(
@@ -358,7 +347,7 @@ export async function checkCharacterPerformance() {
                 "Equip fixture metadata must load on demand",
             )
             const layers = drawingLayers(candidate)
-            if (layers !== null && layers.length > 0 && layers.every((layer) => !bodyLayers.has(layer))) {
+            if (layers.length > 0 && layers.every((layer) => !bodyLayers.has(layer))) {
                 equipItem = candidate
                 break
             }

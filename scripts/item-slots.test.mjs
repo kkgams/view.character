@@ -33,9 +33,13 @@ test("slot relationships load within the two startup queries with exact result c
     try {
         // Consumer-owned synthetic schema: no producer imports or supplied catalog.
         db.exec(`CREATE TABLE slots (id TEXT, name TEXT, icon TEXT, "order" INTEGER);
+            CREATE TABLE items (id TEXT, slot TEXT);
             CREATE TABLE "item-slots" (item TEXT, slot TEXT);
             CREATE TABLE animations (id TEXT, name TEXT, "order" INTEGER);
-            INSERT INTO slots VALUES ('attachment','Attachment','person',0), ('body','Body','person',1);
+            INSERT INTO slots VALUES ('attachment','Attachment','person',0), ('body','Body','person',1),
+                ('empty','Empty','person',2), ('empty-child','Empty child','person',3);
+            INSERT INTO items VALUES ('opaque/one','body'), ('opaque/two','body'), ('attachment/a','attachment');
+            INSERT INTO "item-slots" VALUES ('opaque/one','empty-child');
             INSERT INTO "item-slots" VALUES ('opaque/one','attachment'), ('opaque/two','attachment');
             INSERT INTO animations VALUES ('walk','Walk',0);`)
         const queries = []
@@ -157,6 +161,44 @@ test("hidden equipment contributes no availability, metadata loads or animation 
     assert.deepEqual(packs, ["walk"])
 })
 
+test("motion support follows any drawable path from a root, not board placement or cycles", async () => {
+    const view = fixture()
+    view.loadSlots([
+        slot("detail", ["pendant/a"]),
+        slot("pendant", ["necklace/pirate", "other/a", "detail/a"]),
+        slot("necklace"),
+        slot("other"),
+    ])
+    view.body = "m"
+    view.parts = { detail: "detail/a", pendant: "pendant/a", necklace: "necklace/pirate", other: "other/a" }
+    view.colors = { pendant: "original", detail: "custom" }
+    const before = structuredClone([view.parts, view.colors])
+    const drawing = (body) => [{ mask: 0, body }]
+    view.items = new Map()
+    for (const [slot, id] of Object.entries(view.parts)) {
+        const sheets = new Map([["walk", drawing("mf")]])
+        if (slot !== "necklace") sheets.set("hurt", drawing(slot === "other" ? "f" : "mf"))
+        view.items.set(id, { id, slot, name: slot, sheets, palette: "original" })
+    }
+    view.animations = [{ id: "hurt", name: "Hurt" }, { id: "walk", name: "Walk" }]
+    view.selectedAnimation = "hurt"
+    view.isConnected = true
+    view.palettes = new Map([["original", {}]])
+    view.packCache = new Map()
+    assert.deepEqual(view.motionAvailability().supported, [])
+    assert.deepEqual(view.motionAvailability().missing, ["detail", "pendant", "necklace", "other"])
+    assert.equal(view.canPlayAnimation(), false)
+    await view.prepareSelectedPacks() // No SQL available: not even the compatible pendant may request a pack.
+    assert.equal(view.packCache.size, 0)
+    view.body = "f"
+    assert.deepEqual(view.motionAvailability().supported, ["detail/a", "pendant/a", "other/a"])
+    assert.equal(view.canPlayAnimation(), true)
+    view.body = "m"
+    view.selectedAnimation = "walk"
+    assert.deepEqual(view.motionAvailability().supported, Object.values(view.parts))
+    assert.deepEqual([view.parts, view.colors], before)
+})
+
 test("Clear clears retained hidden equipment and colors without activating hidden inventories", () => {
     const view = fixture(),
         cells = []
@@ -169,16 +211,24 @@ test("Clear clears retained hidden equipment and colors without activating hidde
     assert.deepEqual(cells, ["body", "ordinary"])
 })
 
+const randomItem = (slot) => ({
+    id: `${slot}/a`,
+    slot,
+    palette: "original",
+    sheets: new Map([["walk", [{ mask: 0, body: "m" }]]]),
+})
+
 test("Randomize loads only visible inventories and follows newly unlocked slots", async () => {
     const view = fixture(),
         demanded = []
     view.isConnected = true
+    view.initializeCatalogCaches()
     view.iconScheduler = { generation: 0 }
-    view.inventories = new Map()
-    view.items = new Map()
+    view.selectedAnimation = "walk"
+    view.body = "m"
     view.ensureInventory = async (slot) => {
         demanded.push(slot)
-        const item = { id: `${slot}/a`, palette: "original" }
+        const item = randomItem(slot)
         view.inventories.set(slot, [item])
         view.items.set(item.id, item)
         return true
@@ -186,7 +236,8 @@ test("Randomize loads only visible inventories and follows newly unlocked slots"
     view.updateBoard = view.render = () => {}
     await view.randomize()
     assert.deepEqual(demanded, ["body", "ordinary", "attachment", "detail"])
-    assert.equal(view.parts["cycle-a"], "cycle/a")
+    assert.equal(view.parts["cycle-a"], null)
+    assert.deepEqual(view.activeParts(), ["body/a", "attachment/a", "detail/a", "ordinary/a"])
 })
 
 test("malformed required slot relationships fail instead of silently showing slots", async () => {
@@ -368,12 +419,12 @@ test("the right group is mirrored, placing the lowest-order child nearest its pa
 test("a failed newly unlocked Randomize inventory never publishes partial equipment", async () => {
     const view = fixture()
     view.isConnected = true
+    view.initializeCatalogCaches()
     view.iconScheduler = { generation: 0 }
-    view.inventories = new Map([
-        ["body", [{ id: "body/a", palette: "original" }]],
-        ["ordinary", []],
-    ])
-    view.items = new Map([["body/a", { id: "body/a", palette: "original" }]])
+    view.selectedAnimation = "walk"
+    view.body = "f"
+    view.inventories.set("body", [randomItem("body")])
+    view.inventories.set("ordinary", [])
     const before = { ...view.parts },
         colors = { ...view.colors },
         failure = Error("inventory failed")
@@ -385,4 +436,5 @@ test("a failed newly unlocked Randomize inventory never publishes partial equipm
     await view.randomize()
     assert.deepEqual(view.parts, before)
     assert.deepEqual(view.colors, colors)
+    assert.equal(view.body, "f")
 })
