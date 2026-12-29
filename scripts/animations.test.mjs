@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import test from "node:test"
+import { evaluateView } from "./character-view-test.mjs"
 
 const source = await readFile(new URL("../src/views/view-character.js", import.meta.url), "utf8")
 const View = new Function(
@@ -36,7 +37,7 @@ function viewWith(animations = [animation]) {
                 id: "body/one",
                 name: "Body",
                 slot: "body",
-                palette: "skin",
+                materials: [{ palette: "skin", variants: [] }],
                 sheets: new Map([["walk", [{ mask: 0, layer: 10, body: "m" }]]]),
             },
         ],
@@ -134,27 +135,25 @@ test("startup and reset leave slots empty without selecting or loading an invent
     assert.equal(view.playing, false)
 })
 
-test("palette alternatives require matching index counts, without inferred material categories", () => {
-    const view = viewWith()
-    view.palettes.set("other", {
-        id: "other",
-        colors: [
-            [0, 0, 0, 0],
-            [4, 5, 6, 255],
-        ],
-    })
-    view.palettes.set("wrong-size", {
-        id: "wrong-size",
-        colors: [
-            [0, 0, 0, 0],
-            [4, 5, 6, 255],
-            [7, 8, 9, 255],
-        ],
-    })
+test("cross-family overrides use nearest shade positions without changing the source ramps", () => {
+    const { materialTable } = evaluateView()
+    const short = [
+        [0, 0, 0, 0],
+        [1, 2, 3, 255],
+        [4, 5, 6, 255],
+        [7, 8, 9, 255],
+    ]
+    const palettes = new Map([
+        ["metal", { material: "metal", colors: Array(7) }],
+        ["eyes", { material: "eye", colors: short }],
+    ])
+    const item = { id: "blade", materials: [{ palette: "metal", variants: [] }] }
+    const table = materialTable(item, ["eyes"], palettes)
     assert.deepEqual(
-        view.compatiblePalettes(view.items.get("body/one")).map((palette) => palette.id),
-        ["skin", "other"],
+        table.slice(0, 6),
+        [1, 1, 2, 2, 3, 3].map((i) => short[i]),
     )
+    assert.equal(short.length, 4)
 })
 
 test("slot selection awaits inventory readiness without recomposing the preview", async () => {
@@ -214,12 +213,12 @@ test("slot selection awaits inventory readiness without recomposing the preview"
 
 test("unchanged composition does not replace the canvas clip", () => {
     const view = viewWith()
-    view.colors = { body: "skin" }
+    view.colors = { body: ["skin"] }
     view.previewClip = {}
     view.installCanvasClip = () => {
         throw Error("unchanged clip must not be installed")
     }
-    view.previewKey = JSON.stringify(["walk", "south", "m", [["body/one", "skin"]]])
+    view.previewKey = JSON.stringify(["walk", "south", "m", [["body/one", ["skin"]]]])
     view.required = () => ({ options: [], value: "" })
     view.updateMotionCells = () => {}
     let updates = 0

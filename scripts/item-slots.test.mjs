@@ -113,9 +113,7 @@ test("hiding the active slot cancels its support demand and clears its picker, n
 test("item activation refreshes visibility only when the visible slot set changes", () => {
     const view = fixture(),
         calls = []
-    view.items = new Map(
-        ["body/a", "body/b", "body/other"].map((id) => [id, { id, slot: "body", palette: "original" }]),
-    )
+    view.items = new Map(["body/a", "body/b", "body/other"].map((id) => [id, { id, slot: "body", materials: [] }]))
     view.required = () => ({ querySelectorAll: () => [] })
     view.inventoryGrid = { refresh() {} }
     for (const method of ["closeTip", "refreshPaletteControls", "updatePalettes"]) view[method] = () => {}
@@ -148,7 +146,7 @@ test("hidden equipment contributes no availability, metadata loads or animation 
             {
                 id: "body/other",
                 slot: "body",
-                palette: "original",
+                materials: [],
                 sheets: new Map([["walk", [{ mask: 0, body: "m" }]]]),
             },
         ],
@@ -178,9 +176,12 @@ test("motion support follows any drawable path from a root, not board placement 
     for (const [slot, id] of Object.entries(view.parts)) {
         const sheets = new Map([["walk", drawing("mf")]])
         if (slot !== "necklace") sheets.set("hurt", drawing(slot === "other" ? "f" : "mf"))
-        view.items.set(id, { id, slot, name: slot, sheets, palette: "original" })
+        view.items.set(id, { id, slot, name: slot, sheets, materials: [] })
     }
-    view.animations = [{ id: "hurt", name: "Hurt" }, { id: "walk", name: "Walk" }]
+    view.animations = [
+        { id: "hurt", name: "Hurt" },
+        { id: "walk", name: "Walk" },
+    ]
     view.selectedAnimation = "hurt"
     view.isConnected = true
     view.palettes = new Map([["original", {}]])
@@ -214,7 +215,7 @@ test("Clear clears retained hidden equipment and colors without activating hidde
 const randomItem = (slot) => ({
     id: `${slot}/a`,
     slot,
-    palette: "original",
+    materials: [],
     sheets: new Map([["walk", [{ mask: 0, body: "m" }]]]),
 })
 

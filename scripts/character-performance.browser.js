@@ -115,7 +115,7 @@ export async function checkCharacterPerformance() {
         assert(await view.ensureInventory(largest.slot), "Largest fixture inventory must load explicitly")
         largest.items = view.inventories.get(largest.slot)
         const other = inventories.find((entry) => entry.slot !== largest.slot)
-        view.colors[item.slot] = item.palette
+        view.colors[item.slot] = item.materials.map((part) => part.palette)
         view.selectedAnimation = "walk"
         if (view.selectedSlot !== null) {
             await view.selectSlot(view.selectedSlot)
@@ -138,12 +138,12 @@ export async function checkCharacterPerformance() {
             playing = view.playing
         sql.queryObjects = async function (query, columns, parameters) {
             if (
-                /^SELECT id, name, slot, palette, category FROM items WHERE slot = \? (?:AND id > \? )?ORDER BY id LIMIT 512$/.test(
+                /^SELECT id, name, slot, materials, category FROM inventory WHERE slot = \? (?:AND id > \? )?ORDER BY id LIMIT 512$/.test(
                     query,
                 )
             ) {
                 assert(
-                    columns.join(",") === "id,name,slot,palette,category" && parameters.length >= 1 && parameters.length <= 2,
+                    columns.join(",") === "id,name,slot,materials,category" && parameters.length >= 1 && parameters.length <= 2,
                     "Inventory demand must use scoped metadata pages",
                 )
                 metadataQueries.push({ query, parameters: [...parameters] })

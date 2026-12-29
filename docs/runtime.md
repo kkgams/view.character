@@ -15,8 +15,12 @@ status: reference
   cells, then demanded icons, then current animation/body compatibility warnings.
   Animation changes refresh support in place, retaining nodes, search, focus and
   icons. Equip to load only that item's full sprite metadata and, on first equip,
-  palettes. Recolor only the active equipped item using the aside above the inventory (hidden when empty). Facing and viewport zoom remain available. Indexed defaults retain each sprite's original palette; GPL alternatives need
-  equal index counts. RGBA sprites are not recolored.
+  palettes. Recolor the active equipped item above the inventory. Each channel
+  has its own selector and swatch. Its material family appears first, followed
+  by any exact original colors and all other shared families.
+  For example, the fishing rod's grip can use a cloth palette without changing
+  the reel. Select the marked default to restore that channel. Items without
+  mapped channels have no recolor panel. Facing and zoom remain available.
 - **C3 — Playback:** the sidebar’s Animation section groups animation selection,
   Facing direction and playback. SQLite animations supply `id, name`. Temporary explicit
   `animationSettings` at the top of the View supplies geometry, directions,
@@ -39,7 +43,7 @@ status: reference
   selection persists across mode switches, not Reset. Rendering stays asynchronous
   and publishes one complete static image; obsolete work cannot publish. Inventory
   compatibility hints continue to refer to the last selected playback animation.
-  No new View-local CSS or catalog/schema dependencies are added.
+  Both modes use the same material and sprite records.
 - **C4 — Reload:** Reset clears all caches and transient selections, then queries
   only slots and animations without changing database records. No slot is active;
   inventories and palettes stay unloaded until needed. Selection is not saved.
@@ -100,8 +104,8 @@ Host `/util/sql.js`.
 All equipment is empty and `selectedSlot` is `null`; no inventories, sprite
 metadata or palettes load, and no palette UI is shown.
 
-Activating a slot first loads its inventory metadata: select `id, name, slot, palette, category`
-without image bytes using `WHERE slot = ? ORDER BY id LIMIT 512`, then
+Activating a slot first loads metadata without image bytes: select
+`id, name, slot, materials, category` from the `inventory` view using `WHERE slot = ? ORDER BY id LIMIT 512`, then
 `WHERE slot = ? AND id > ? ORDER BY id LIMIT 512` for subsequent pages.
 The nullable text `items.category` groups the active slot's filtered inventory.
 Each nonempty category has a static full-width heading (`colspan="3"`), followed
@@ -192,9 +196,10 @@ with its signature unchanged.
 
 Image decoding remains capped at eight concurrent decoders. Icons browser-decode supplied
 bytes in their original format and size, without 32px, indexed or GPL assumptions.
-Sprite BLOBs preserve indexed PNG indices (including duplicate RGB roles); other
-browser-supported formats retain original RGBA, never fabricated indices or
-recoloring. Indexed defaults do not require an exact GPL match.
+The material-enabled schema is required. Fetch `roles` with `data` for the
+selected sprite rows. Indexed PNGs use only explicitly mapped roles, including
+separate roles for duplicate RGB values. Alpha, masks, fixed colors and unindexed
+images stay unchanged. See [[layers|the material and layer contract]].
 
 Layers are any positive safe integers in numeric paint order, not a fixed
 inventory. Masks erase target drawing buffers before flattening; duplicate drawing

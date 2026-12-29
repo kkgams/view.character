@@ -83,7 +83,7 @@ function fixture(t) {
         id: "item",
         slot: "body",
         name: "Item",
-        palette: "original",
+        materials: [],
         sheets: new Map(motions.map((m, i) => [m.id, [components[i]]])),
     }
     const commits = []
@@ -97,7 +97,7 @@ function fixture(t) {
         isConnected: true,
         slots: [{ id: "body", requiredItems: [] }],
         parts: { body: "item" },
-        colors: { body: "original" },
+        colors: { body: [] },
         items: new Map([["item", item]]),
         palettes: new Map([["original", { colors: [] }]]),
         previewRequest: {},
@@ -176,7 +176,7 @@ test("a dependent draws only on sheets with its owner and never requests an orph
     const { view, item, motions } = fixture(t)
     view.slots.push({ id: "attachment", requiredItems: [item.id] })
     view.parts.attachment = "attached"
-    view.colors.attachment = "original"
+    view.colors.attachment = []
     view.items.set("attached", { ...item, id: "attached", slot: "attachment", sheets: new Map(item.sheets) })
     item.sheets.delete("first")
     const [source] = await view.packCache.get(view.packKey(item, motions[1]))
@@ -279,7 +279,7 @@ test("one incompatible drawing omits the entire pack and its dependents, not oth
         const { item: id, slot } = pack[0]
         view.slots.push({ id: slot, requiredItems })
         view.parts[slot] = id
-        view.colors[slot] = item.palette
+        view.colors[slot] = []
         const entry = { ...item, id, slot, name: id, sheets: new Map([[first.id, pack]]) }
         view.items.set(id, entry)
         view.packCache.set(view.packKey(entry, first), Promise.resolve(pack))

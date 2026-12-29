@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { evaluateView } from "./character-view-test.mjs"
 
-const item = (id, category, name = id) => ({ id: `body/${id}`, name, slot: "body", palette: "skin", category })
+const item = (id, category, name = id) => ({ id: `body/${id}`, name, slot: "body", materials: "[]", category })
 
 function picker(t, inventory, search = "") {
     const previous = globalThis.document
@@ -127,9 +127,9 @@ test("inventory metadata requires nullable text category without loading images"
                 async queryObjects(query, columns, params) {
                     assert.equal(
                         query,
-                        "SELECT id, name, slot, palette, category FROM items WHERE slot = ? ORDER BY id LIMIT 512",
+                        "SELECT id, name, slot, materials, category FROM inventory WHERE slot = ? ORDER BY id LIMIT 512",
                     )
-                    assert.deepEqual(columns, ["id", "name", "slot", "palette", "category"])
+                    assert.deepEqual(columns, ["id", "name", "slot", "materials", "category"])
                     assert.deepEqual(params, ["body"])
                     return [item("a", category)]
                 },

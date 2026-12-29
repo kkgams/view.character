@@ -90,20 +90,20 @@ test("item metadata omits icon BLOBs and parsing", async () => {
         {
             async queryObjects(query, columns, params) {
                 calls.push({ query, columns, params })
-                return [{ id: "slot/opaque", name: "Item", slot: "slot", palette: "original", category: null }]
+                return [{ id: "slot/opaque", name: "Item", slot: "slot", materials: "[]", category: null }]
             },
         },
         "slot",
     )
     assert.deepEqual(calls, [
         {
-            query: "SELECT id, name, slot, palette, category FROM items WHERE slot = ? ORDER BY id LIMIT 512",
-            columns: ["id", "name", "slot", "palette", "category"],
+            query: "SELECT id, name, slot, materials, category FROM inventory WHERE slot = ? ORDER BY id LIMIT 512",
+            columns: ["id", "name", "slot", "materials", "category"],
             params: ["slot"],
         },
     ])
     assert.deepEqual(items, [
-        { id: "slot/opaque", name: "Item", slot: "slot", palette: "original", category: null, sheets: null },
+        { id: "slot/opaque", name: "Item", slot: "slot", materials: [], category: null, sheets: null },
     ])
 })
 

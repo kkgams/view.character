@@ -38,6 +38,7 @@ test("Randomize uses lazy drawing flags for the chosen shape and follows only ne
     const db = new DatabaseSync(":memory:")
     t.after(() => db.close())
     db.exec(`CREATE TABLE items (id TEXT, slot TEXT, name TEXT DEFAULT 'Part', palette TEXT DEFAULT 'skin', category TEXT);
+        CREATE VIEW inventory AS SELECT id,slot,name,category,'[]' AS materials FROM items;
         CREATE TABLE sprites (id TEXT, item TEXT, animation TEXT, body TEXT, mask INTEGER, layer INTEGER DEFAULT 1);
         INSERT INTO items (id, slot) VALUES ('body/a','body'), ('body/b','body'), ('hair/a','hair'), ('hair/b','hair'),
             ('chain/a','chain'), ('pendant/a','pendant'), ('bow/a','bow');
@@ -63,11 +64,12 @@ test("Randomize uses lazy drawing flags for the chosen shape and follows only ne
     await view.randomize()
     assert.equal(view.body, "f")
     assert.deepEqual(view.parts, { hair: "hair/b", body: "body/b", chain: null, pendant: null, bow: "bow/a" })
-    assert.deepEqual(view.colors, { hair: "skin", body: "skin", bow: "skin" })
+    assert.deepEqual(view.colors, { hair: [], body: [], bow: [] })
     assert.equal(view.inventories.has("pendant"), false)
-    assert.deepEqual(calls.filter(({ query }) => query.startsWith("SELECT id, item")).map(({ params }) => params), [
-        ["body/b"],
-    ])
+    assert.deepEqual(
+        calls.filter(({ query }) => query.startsWith("SELECT id, item")).map(({ params }) => params),
+        [["body/b"]],
+    )
     assert.ok(calls.every(({ columns }) => !columns.includes("icon") && !columns.includes("data")))
     assert.equal(view.item("hair/b").sheets, null)
     view.selectedAnimation = "idle"
@@ -106,7 +108,8 @@ test("Randomize exhausts unsupported batches once, retains shape and reuses cach
 
 for (const change of ["equip", "animation", "reset", "disconnect"]) {
     test(`Randomize cancels during a compatibility batch on ${change}`, async () => {
-        const gate = deferred(), calls = []
+        const gate = deferred(),
+            calls = []
         const view = fixture(async (query, columns, params) => {
             calls.push({ query, columns, params })
             return gate.promise
@@ -244,11 +247,13 @@ const itemRow = (slot = "body", suffix = "one") => ({
     id: `${slot}/${suffix}`,
     name: suffix,
     slot,
-    palette: "skin",
+    materials: JSON.stringify([{ channel: 0, name: "Skin", material: "body", palette: "skin", variants: [] }]),
     category: null,
 })
 const spriteRow = (item = "body/one", id = "opaque") => ({ id, item, animation: "walk", layer: 1, mask: 0, body: "m" })
-const paletteRows = () => [{ id: "skin", name: "Skin", data: "GIMP Palette\nName: Skin\n1 2 3 Shade\n" }]
+const paletteRows = () => [
+    { id: "skin", name: "Skin", material: "body", data: "GIMP Palette\nName: Skin\n1 2 3 Shade\n" },
+]
 
 function fixture(queryObjects) {
     const { ViewCharacter } = evaluateView({ queryObjects })
@@ -280,7 +285,7 @@ function fixture(queryObjects) {
     return view
 }
 function addItem(view, row = itemRow()) {
-    const item = { ...row, sheets: null }
+    const item = { ...row, materials: JSON.parse(row.materials), sheets: null }
     view.items.set(item.id, item)
     return item
 }
@@ -400,10 +405,10 @@ test("equipping metadata-loaded item with unknown palette fails before BLOB dema
     const calls = [],
         view = fixture(async (query) => {
             calls.push(query)
-            assert.equal(query, "SELECT id, name, data FROM palettes ORDER BY id")
+            assert.equal(query, "SELECT id, name, data, material FROM palettes ORDER BY id")
             return paletteRows()
         })
-    const item = addItem(view, { ...itemRow(), palette: "missing" })
+    const item = addItem(view, { ...itemRow(), materials: itemRow().materials.replace("skin", "missing") })
     item.sheets = new Map([["walk", [spriteRow()]]])
     view.selectedSlot = "body"
     selectionShell(view)
@@ -431,8 +436,8 @@ test("inventory deduplicates demand and cached revisits are SQL-free", async () 
         second = view.ensureInventory("body")
     assert.equal(calls.length, 1)
     assert.deepEqual(calls[0], {
-        query: "SELECT id, name, slot, palette, category FROM items WHERE slot = ? ORDER BY id LIMIT 512",
-        columns: ["id", "name", "slot", "palette", "category"],
+        query: "SELECT id, name, slot, materials, category FROM inventory WHERE slot = ? ORDER BY id LIMIT 512",
+        columns: ["id", "name", "slot", "materials", "category"],
         params: ["body"],
     })
     gate.resolve([itemRow("body", "z"), itemRow("body", "a")])
@@ -454,7 +459,7 @@ for (const [label, rows, pattern] of [
     ["wrong slot", [itemRow("hair")], /unexpected slot reference/],
     ["invalid ID", [{ ...itemRow(), id: "unscoped" }], /invalid item ID/],
     ["blank name", [{ ...itemRow(), name: "" }], /item name/],
-    ["invalid palette", [{ ...itemRow(), palette: "" }], /item palette/],
+    ["invalid palette", [{ ...itemRow(), materials: itemRow().materials.replace("skin", "") }], /item palette/],
     ["duplicate ID", [itemRow(), itemRow()], /duplicate item/],
     ["malformed result", null, /expected rows/],
 ])
@@ -512,8 +517,8 @@ test("palettes are lazy, deduplicated and cached", async () => {
         second = view.ensurePalettes()
     assert.equal(calls.length, 1)
     assert.deepEqual(calls[0], {
-        query: "SELECT id, name, data FROM palettes ORDER BY id",
-        columns: ["id", "name", "data"],
+        query: "SELECT id, name, data, material FROM palettes ORDER BY id",
+        columns: ["id", "name", "data", "material"],
         params: undefined,
     })
     gate.resolve(paletteRows())

@@ -71,7 +71,7 @@ export async function checkCharacterMotions() {
         assert(view.itemSupportsMotion(body, walk), "Compatible body Walk sample required")
         // First items in every slot may legitimately conflict; test only the body.
         view.parts = Object.fromEntries(view.slots.map(({ id }) => [id, id === body.slot ? body.id : null]))
-        view.colors[body.slot] = body.palette
+        view.colors[body.slot] = body.materials.map((part) => part.palette)
         view.direction = "south"
         view.playing = false
         view.selectedAnimation = "walk"

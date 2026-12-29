@@ -18,9 +18,9 @@ function policy(database = {}) {
             "\nreturn { animationSettings, selectAnimationPack, orderedComponents, loadCatalog, loadInventory, loadSpriteMetadata, loadPalettes }",
     )(database, class {}, { define() {} })
 }
-const spriteColumns = ["id", "item", "animation", "layer", "mask", "body", "data"]
+const spriteColumns = ["id", "item", "animation", "layer", "mask", "body", "data", "roles"]
 const packQuery = (count) =>
-    `SELECT id, item, animation, layer, mask, body, data FROM sprites WHERE item = ? AND animation = ? AND id IN (${Array(count).fill("?").join(", ")}) ORDER BY id`
+    `SELECT id, item, animation, layer, mask, body, data, roles FROM sprites WHERE item = ? AND animation = ? AND id IN (${Array(count).fill("?").join(", ")}) ORDER BY id`
 const item = { id: "body/base" }
 const state = { animation: "walk", body: "m" }
 const withRows = (rows) => ({ ...item, sheets: new Map([["walk", rows]]) })
@@ -101,7 +101,11 @@ test("pack query binds all compatible drawings and masks in SQL order", async ()
 test("Crusader walk keeps the shared background and the selected foreground and masks", async () => {
     const rows = [sprite("01", "mflp"), sprite("02", "ml", 20), sprite("03", "fp", 20), sprite("04", "mf", 10, 1)]
     for (const body of "mflp") {
-        const result = await policy().selectAnimationPack(withRows(rows), { ...state, body }, selectionDatabase(rows, body))
+        const result = await policy().selectAnimationPack(
+            withRows(rows),
+            { ...state, body },
+            selectionDatabase(rows, body),
+        )
         const expected = [rows[0], rows["ml".includes(body) ? 1 : 2]]
         if ("mf".includes(body)) expected.push(rows[3])
         assert.deepEqual(result, expected)
@@ -209,9 +213,9 @@ function catalogRecords() {
             { id: "hair", name: "Hair", icon: "person", order: "external" },
         ],
         animations: [{ id: "walk", name: "Walking" }],
-        palettes: [{ id: "skin", name: "Skin", data: "GIMP Palette\nName: Skin\n1 2 3 visible\n" }],
+        palettes: [{ id: "skin", name: "Skin", material: "body", data: "GIMP Palette\nName: Skin\n1 2 3 visible\n" }],
         // Not a PNG: loading metadata must not decode icons or sprite BLOBs.
-        items: [{ id: "body/base", name: "Base", slot: "body", palette: "skin", category: null, icon: [7, 8, 9] }],
+        inventory: [{ id: "body/base", name: "Base", slot: "body", materials: "[]", category: null, icon: [7, 8, 9] }],
         sprites: [{ id: "body/base/walk_999", item: "body/base", animation: "walk", layer: 999, mask: 0, body: "mf" }],
     }
 }
@@ -223,7 +227,7 @@ function catalogDatabase(records) {
             const table = / FROM (\w+)/.exec(query)?.[1]
             assert.ok(Object.hasOwn(records, table), `unexpected query: ${query}`)
             const order = table === "slots" ? '"order", id' : table === "animations" ? '"order", id' : "id"
-            const filter = table === "items" ? "slot" : table === "sprites" ? "item" : null
+            const filter = table === "inventory" ? "slot" : table === "sprites" ? "item" : null
             assert.equal(
                 query,
                 table === "slots"
@@ -239,7 +243,7 @@ function catalogDatabase(records) {
                 )
             if (table === "animations") assert.deepEqual(columns, ["id", "name"])
             if (table === "sprites")
-                assert.deepEqual(columns, spriteColumns.slice(0, -1), "availability needs metadata, never eager BLOBs")
+                assert.deepEqual(columns, spriteColumns.slice(0, -2), "availability needs metadata, never eager BLOBs")
             calls.push(table)
             return records[table].map((row) =>
                 Object.fromEntries(
@@ -277,7 +281,7 @@ test("catalog keeps SQL slot ordering and augments animation IDs without fetchin
         [0, 0, 0, 0],
         [1, 2, 3, 255],
     ])
-    assert.deepEqual(database.calls, ["slots", "animations", "items", "sprites", "palettes"])
+    assert.deepEqual(database.calls, ["slots", "animations", "inventory", "sprites", "palettes"])
     assert.deepEqual(records, before, "loading must not rewrite database records")
 })
 

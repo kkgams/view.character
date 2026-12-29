@@ -42,9 +42,9 @@ function selectionFixture() {
         parts: { body: "one", hair: "hair" },
         colors: { body: "old", hair: "hair-palette" },
         items: new Map([
-            ["one", { id: "one", slot: "body", palette: "old" }],
-            ["two", { id: "two", slot: "body", palette: "new" }],
-            ["hair", { id: "hair", slot: "hair", palette: "hair-palette" }],
+            ["one", { id: "one", slot: "body", materials: [{ palette: "old" }] }],
+            ["two", { id: "two", slot: "body", materials: [{ palette: "new" }] }],
+            ["hair", { id: "hair", slot: "hair", materials: [{ palette: "hair-palette" }] }],
         ]),
         shadowRoot: { activeElement: cells[2], querySelectorAll: () => cells },
         required(selector) {
@@ -86,7 +86,7 @@ for (const id of ["two", null])
         view.selectItem(id)
         // No await: equipment feedback must precede async preview preparation.
         assert.equal(view.parts.body, id)
-        assert.equal(view.colors.body, id === null ? undefined : "new")
+        assert.deepEqual(view.colors.body, id === null ? undefined : ["new"])
         assert.equal(view.parts.hair, "hair")
         assert.equal(view.colors.hair, "hair-palette")
         assert.deepEqual(
@@ -214,7 +214,7 @@ function renderingFixture(t) {
         mask: 0,
         image: { width: 2, height: 1, pixels: new Uint8ClampedArray([255, 0, 0, 255, 0, 0, 255, 255]) },
     }
-    const item = { id: "one", name: "One", slot: "body", palette: "original", sheets: new Map([["tiny", [component]]]) }
+    const item = { id: "one", name: "One", slot: "body", materials: [], sheets: new Map([["tiny", [component]]]) }
     const commits = [],
         status = {},
         facing = { options: [{ value: "south" }] }
@@ -229,7 +229,7 @@ function renderingFixture(t) {
         playing: false,
         slots: [{ id: "body", requiredItems: [] }],
         parts: { body: "one" },
-        colors: { body: "original" },
+        colors: { body: [] },
         items: new Map([["one", item]]),
         palettes: new Map([
             [

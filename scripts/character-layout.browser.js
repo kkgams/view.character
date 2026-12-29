@@ -237,7 +237,7 @@ export async function checkCharacterLayout() {
             "A compatible body Walk sample and temporary body m are required",
         )
         view.parts = Object.fromEntries(view.slots.map(({ id }) => [id, id === body.slot ? body.id : null]))
-        view.colors[body.slot] = body.palette
+        view.colors[body.slot] = body.materials.map((part) => part.palette)
         view.selectedAnimation = "walk"
         view.direction = "south"
         view.playing = false
@@ -310,25 +310,29 @@ export async function checkCharacterLayout() {
             "Animation options must display SQL names in SQL order",
         )
         const items = await sql.queryObjects(
-            "SELECT id, name, slot, palette FROM items WHERE slot = ? ORDER BY id",
-            ["id", "name", "slot", "palette"],
+            "SELECT id, name, slot, materials FROM inventory WHERE slot = ? ORDER BY id",
+            ["id", "name", "slot", "materials"],
             [body.slot],
         )
         assert(
             JSON.stringify(
-                [...view.items.values()].map(({ id, name, slot, palette }) => ({ id, name, slot, palette })),
+                [...view.items.values()].map(({ id, name, slot, materials }) => ({
+                    id, name, slot, materials: JSON.stringify(materials),
+                })),
             ) === JSON.stringify(items),
             "Only demanded body inventory metadata must match scoped SQL",
         )
-        const palettes = await sql.queryObjects("SELECT id, name, data FROM palettes ORDER BY id", [
+        const palettes = await sql.queryObjects("SELECT id, name, data, material FROM palettes ORDER BY id", [
             "id",
             "name",
             "data",
+            "material",
         ])
         assert(
-            JSON.stringify([...view.palettes.values()].map(({ id, name, data }) => ({ id, name, data }))) ===
-                JSON.stringify(palettes),
-            "Palette names and original GPL text must match SQL",
+            JSON.stringify(
+                [...view.palettes.values()].map(({ id, name, data, material }) => ({ id, name, data, material })),
+            ) === JSON.stringify(palettes),
+            "Palette names, material families and original GPL text must match SQL",
         )
         checks += 5
         for (const slot of view.visibleSlots()) {

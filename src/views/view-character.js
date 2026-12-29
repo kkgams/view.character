@@ -71,8 +71,8 @@ async function selectAnimationPack(item, characterState, database = sql) {
         const page = pack.slice(offset, offset + 256)
         const ids = page.map((row) => row.id)
         const rows = await database.queryObjects(
-            `SELECT id, item, animation, layer, mask, body, data FROM sprites WHERE item = ? AND animation = ? AND id IN (${ids.map(() => "?").join(", ")}) ORDER BY id`,
-            ["id", "item", "animation", "layer", "mask", "body", "data"],
+            `SELECT id, item, animation, layer, mask, body, data, roles FROM sprites WHERE item = ? AND animation = ? AND id IN (${ids.map(() => "?").join(", ")}) ORDER BY id`,
+            ["id", "item", "animation", "layer", "mask", "body", "data", "roles"],
             [item.id, characterState.animation, ...ids],
         )
         assert(
@@ -421,10 +421,12 @@ async function loadCatalog(sql) {
 }
 async function loadPalettes(sql) {
     const palettes = new Map()
-    for (const row of await catalogQuery(sql, "palettes", ["id", "name", "data"], "id")) {
+    for (const row of await catalogQuery(sql, "palettes", ["id", "name", "data", "material"], "id")) {
         id(row.id, "palette ID")
         text(row.name, "palette name")
+        if (row.material !== null) id(row.material, "palette material")
         const parsed = parseGpl(row.data)
+        assert(parsed.colors.length <= 17, `${row.id}: expected at most 16 shades`)
         assert(parsed.name === row.name, `${row.id}: stored GPL Name mismatch`)
         unique(palettes, { ...row, colors: parsed.colors, colorNames: parsed.colorNames }, "palette")
     }
@@ -433,8 +435,8 @@ async function loadPalettes(sql) {
 async function loadInventory(sql, slot, isCurrent = () => true) {
     const rows = await pagedMetadata(
         sql,
-        "items",
-        ["id", "name", "slot", "palette", "category"],
+        "inventory",
+        ["id", "name", "slot", "materials", "category"],
         "slot",
         slot,
         isCurrent,
@@ -444,7 +446,19 @@ async function loadInventory(sql, slot, isCurrent = () => true) {
     for (const row of rows) {
         text(row.name, "item name")
         id(row.slot, "item slot")
-        id(row.palette, "item palette")
+        row.materials = JSON.parse(row.materials)
+        assert(Array.isArray(row.materials) && row.materials.length <= 16, `${row.id}: invalid material channels`)
+        row.materials.forEach((part, channel) => {
+            assert(part.channel === channel, `${row.id}: invalid material channel order`)
+            text(part.name, "channel name")
+            id(part.material, "material family")
+            id(part.palette, "item palette")
+            assert(
+                Array.isArray(part.variants) && new Set(part.variants).size === part.variants.length,
+                `${row.id}: invalid local palettes`,
+            )
+            for (const variant of part.variants) id(variant, "local palette")
+        })
         assert(row.category === null || typeof row.category === "string", `${row.id}: invalid item category`)
         assert(
             typeof row.id === "string" &&
@@ -762,14 +776,101 @@ async function decodeSprite(blob, label) {
     if (bytes.length > 25 && bytes[0] === 137 && bytes[25] === 3) return decodeIndexedPng(bytes, label)
     return decodeSourceImage(bytes)
 }
+// A PNG index can denote a fixed color, or one of 256 local material/shade
+// roles. A separate map keeps transparency, duplicate RGB roles and compact
+// 1/2/4-bit PNGs intact; no RGB matching happens in the View.
+function bindRoles(image, row, item, palettes) {
+    if (row.roles === null) return
+    const bytes = bytesOf(row.roles)
+    assert(
+        !row.mask && Array.isArray(image.palette) && bytes.length && bytes.length % 2 === 0,
+        `${row.id}: invalid sprite roles`,
+    )
+    const roles = Array(image.palette.length).fill(null)
+    for (let i = 0; i < bytes.length; i += 2) {
+        const index = bytes[i],
+            code = bytes[i + 1]
+        assert(roles[index] === null && code < item.materials.length * 16, `${row.id}: invalid material role`)
+        const ramp = palettes.get(item.materials[code >> 4].palette).colors
+        const color = ramp[(code & 15) + 1]
+        assert(
+            Array.isArray(color) && color.slice(0, 3).every((v, j) => v === image.palette[index][j]),
+            `${row.id}: invalid default shade`,
+        )
+        roles[index] = code
+    }
+    image.roles = roles
+}
+
+function paletteOptions(part, palettes) {
+    // Material is a preference, not an eligibility check. Local baked colors
+    // only make sense for the exact channel whose shades they reproduce.
+    const groups = new Map([
+        [part.material, []],
+        [null, []],
+    ])
+    for (const palette of palettes.values()) {
+        if (palette.material === null && !part.variants.includes(palette.id)) continue
+        if (!groups.has(palette.material)) groups.set(palette.material, [])
+        groups.get(palette.material).push(palette)
+    }
+    let html = ""
+    for (const [family, choices] of groups) {
+        if (!choices.length) continue
+        const heading = family === null ? "Original colors" : family[0].toUpperCase() + family.slice(1)
+        html += `<optgroup label="${htmlText(heading)}">`
+        for (const { id, name } of choices) {
+            const [scheme, material, label] = name.split("/")
+            const color = label ? label[0].toUpperCase() + label.slice(1).replaceAll("_", " ") : name
+            const source = !label || scheme === "baked" ? "" : ` · ${material} ${scheme.toUpperCase()}`
+            const suffix = id === part.palette ? " (default)" : ""
+            html += `<option value="${htmlText(id)}">${htmlText(color + source + suffix)}</option>`
+        }
+        html += "</optgroup>"
+    }
+    return html
+}
+
+function materialTable(item, selections, palettes) {
+    assert(
+        Array.isArray(selections) && selections.length === item.materials.length,
+        `${item.id}: missing palette selection`,
+    )
+    const table = new Array(256)
+    item.materials.forEach((part, i) => {
+        const selected = palettes.get(selections[i])
+        assert(
+            selected && (selected.material !== null || part.variants.includes(selected.id)),
+            `${item.id}: invalid palette selection`,
+        )
+        const count = palettes.get(part.palette).colors.length - 1
+        // Shared ramps may have fewer or more shades. Match their endpoints
+        // and choose the nearest ordinal shade; never interpolate new colors.
+        for (let shade = 0; shade < count; shade++) {
+            const position = count === 1 ? 0.5 : shade / (count - 1)
+            table[(i << 4) | shade] = selected.colors[1 + Math.round(position * (selected.colors.length - 2))]
+        }
+    })
+    return table
+}
+
+function mappedColors(image, table) {
+    if (table === null || !image.roles) return image.palette
+    return image.roles.map((code, i) => {
+        const original = image.palette[i]
+        if (code === null) return original
+        const color = table[code]
+        assert(color, `missing material shade ${code}`)
+        return [color[0], color[1], color[2], original[3]]
+    })
+}
 function sourcePixels(image, replacement) {
     if (image.pixels !== undefined) {
         assert(image.pixels.length === image.width * image.height * 4, "invalid RGBA raster")
         return image.pixels
     }
     validateImage(image)
-    const colors = replacement === null ? image.palette : replacement
-    assert(Array.isArray(colors) && colors.length === image.palette.length, "replacement palette count mismatch")
+    const colors = mappedColors(image, replacement)
     const pixels = new Uint8ClampedArray(image.width * image.height * 4)
     image.indices.forEach((index, i) => {
         pixels.set(colors[index], i * 4)
@@ -810,12 +911,15 @@ function composeFrame(components, animation, direction, column, paletteForItem) 
         assert(fitsSheet(c.image, animation), `${c.id}: component geometry mismatch`)
         if (c.mask) continue
         assert(paletteForItem.has(c.item), `missing palette selection for ${c.item}`)
-        const pixels = sourcePixels(c.image, paletteForItem.get(c.item))
+        const { image } = c
+        const colors = image.pixels === undefined ? mappedColors(image, paletteForItem.get(c.item)) : null
         const buffer = new Uint8ClampedArray(width * height * 4)
         for (let y = 0; y < height; y++)
             for (let x = 0; x < width; x++) {
-                const offset = ((row * height + y) * c.image.width + column * width + x) * 4
-                buffer.set(pixels.subarray(offset, offset + 4), (y * width + x) * 4)
+                const offset = (row * height + y) * image.width + column * width + x
+                const color =
+                    colors === null ? image.pixels.subarray(offset * 4, offset * 4 + 4) : colors[image.indices[offset]]
+                buffer.set(color, (y * width + x) * 4)
             }
         layers.set(c.layer, buffer)
     }
@@ -1155,10 +1259,13 @@ export class ViewCharacter extends ViewCanvasBase {
         assert(id !== null, `palette slot has no equipped item: ${slot}`)
         return this.item(id)
     }
-    compatiblePalettes(item) {
-        const original = this.palettes.get(item.palette)
-        assert(original, `missing default palette ${item.palette}`)
-        return [...this.palettes.values()].filter((palette) => palette.colors.length === original.colors.length)
+    materialTables(ids) {
+        return new Map(
+            ids.map((id) => {
+                const item = this.item(id)
+                return [id, materialTable(item, this.colors[item.slot], this.palettes)]
+            }),
+        )
     }
     loadSlots(records) {
         assert(Array.isArray(records) && records.length > 0, "slot registry must not be empty")
@@ -1580,18 +1687,35 @@ export class ViewCharacter extends ViewCanvasBase {
     async prepareSelectedPacks(request = this.previewRequest) {
         const selected = this.activeParts().map((id) => this.item(id))
         const needed = selected.filter((item) => item.sheets === null)
-        if (needed.length || selected.some((item) => !this.palettes.has(item.palette))) {
+        const loading = needed.length || (selected.length && !this.palettes.size)
+        if (loading) {
             const ready = await Promise.all([
                 this.ensurePalettes(),
                 ...needed.map((item) => this.ensureItemMetadata(item)),
             ])
-            if (ready.includes(false) || this.previewRequest !== request || !this.isConnected) return
-            for (const item of selected)
-                assert(this.palettes.has(item.palette), `${item.id}: unknown palette reference`)
+            if (ready.includes(false)) return
+        }
+        if (this.previewRequest !== request || !this.isConnected) return
+        for (const item of selected) {
+            for (const part of item.materials) {
+                const base = this.palettes.get(part.palette)
+                assert(
+                    base && (base.material !== null || part.variants.includes(part.palette)),
+                    `${item.id}: unknown palette reference`,
+                )
+                for (const id of part.variants) {
+                    const option = this.palettes.get(id)
+                    assert(
+                        option && option.material === null && option.colors.length === base.colors.length,
+                        `${item.id}: invalid local palette`,
+                    )
+                }
+            }
+        }
+        if (loading) {
             this.updatePalettePanel()
             this.updateMotionCells()
         }
-        if (this.previewRequest !== request || !this.isConnected) return
         const bodyItem = selected.find((item) => item.slot === BODY_SLOT_ID)
         if (bodyItem !== undefined) {
             const body = bodyType(bodyItem)
@@ -1620,6 +1744,7 @@ export class ViewCharacter extends ViewCanvasBase {
                             return Promise.all(
                                 rows.map(async (row) => {
                                     const image = await decodeSprite(row.data, row.id)
+                                    bindRoles(image, row, item, this.palettes)
                                     if (row.mask) validateMask(image, row.id)
                                     return { ...row, slot: item.slot, image }
                                 }),
@@ -1952,7 +2077,7 @@ export class ViewCharacter extends ViewCanvasBase {
                         state.body = bodyType(item)
                     }
                     parts[slot] = item.id
-                    colors[slot] = item.palette
+                    colors[slot] = item.materials.map((part) => part.palette)
                 }
             }
             this.body = state.body
@@ -1992,7 +2117,7 @@ export class ViewCharacter extends ViewCanvasBase {
         if (id !== null) {
             const item = this.item(id)
             assert(item.slot === slot, "inventory item belongs to another slot")
-            this.colors[slot] = item.palette
+            this.colors[slot] = item.materials.map((part) => part.palette)
         }
         const previous = this.equipmentGroups()
         this.parts[slot] = id
@@ -2298,14 +2423,7 @@ export class ViewCharacter extends ViewCanvasBase {
             }),
             motion.id,
         )
-        const palettes = new Map(
-            availability.supported.map((id) => {
-                const item = this.item(id)
-                const palette = this.palettes.get(this.colors[item.slot])
-                assert(palette, `missing palette for ${item.id}`)
-                return [id, this.colors[item.slot] === item.palette ? null : palette.colors]
-            }),
-        )
+        const palettes = this.materialTables(availability.supported)
         const direction = this.direction
         const width = motion.frame_width
         const height = motion.frame_height
@@ -2377,14 +2495,7 @@ export class ViewCharacter extends ViewCanvasBase {
             )
             if (this.previewRequest !== request || !this.isConnected) return
             const components = orderedComponents(packs.flat(), motion.id)
-            const palettes = new Map(
-                availability.supported.map((id) => {
-                    const item = this.item(id)
-                    const palette = this.palettes.get(this.colors[item.slot])
-                    assert(palette, `missing palette for ${item.id}`)
-                    return [id, this.colors[item.slot] === item.palette ? null : palette.colors]
-                }),
-            )
+            const palettes = this.materialTables(availability.supported)
             for (const [row, code] of [...motion.directions].entries()) {
                 const direction = { N: "north", E: "east", S: "south", W: "west" }[code]
                 for (let column = 0; column < motion.frame_count; column++) {
@@ -2525,38 +2636,37 @@ export class ViewCharacter extends ViewCanvasBase {
         const slot = this.selectedSlot
         if (slot === null || this.parts[slot] === null) return
         const item = this.paletteItem(slot)
+        if (!item.materials.length) return
         const panel = document.createElement("fieldset")
         panel.dataset.element = "recolor"
-        const name = this.slotRecord(slot).name
-        if (!this.palettes.has(item.palette)) {
+        if (!this.palettes.size) {
             panel.innerHTML = '<legend>Recolor</legend><output class="info">Loading palettes…</output>'
         } else {
-            const choices = this.compatiblePalettes(item)
-            assert(
-                choices.some((palette) => palette.id === this.colors[slot]),
-                "unknown selected palette",
-            )
-            panel.innerHTML = `<legend>Recolor</legend><table aria-label="Part palettes"><thead><tr><th scope="col">Palette</th><th scope="col">Colors</th></tr></thead><tbody>
-                <tr><td><select data-color="${htmlText(slot)}" aria-label="${htmlText(name)} palette">${choices
-                    .map((palette) => `<option value="${htmlText(palette.id)}">${htmlText(palette.name)}</option>`)
-                    .join("")}</select></td>
-                <td><widget-animation-preview data-palette="${htmlText(slot)}" aria-hidden="true"></widget-animation-preview></td></tr>
-                </tbody></table>`
-            const select = panel.querySelector("select")
-            select.value = this.colors[slot]
-            select.addEventListener("change", () => {
-                assert(
-                    this.compatiblePalettes(this.paletteItem(slot)).some((palette) => palette.id === select.value),
-                    "incompatible palette selection",
-                )
-                this.randomizeRequest = null
-                this.colors[slot] = select.value
-                this.updatePalettes(slot)
-                void this.updatePreview()
+            const rows = item.materials.map((part, index) => {
+                const label = `${this.slotRecord(slot).name}: ${part.name} palette`
+                return `<tr><td>${htmlText(part.name)}</td>
+                    <td><widget-animation-preview data-palette="${index}" aria-hidden="true"></widget-animation-preview></td></tr>
+                    <tr><td colspan="2"><select data-color="${index}" aria-label="${htmlText(label)}">${paletteOptions(part, this.palettes)}</select></td></tr>`
+            })
+            panel.innerHTML = `<legend>Recolor</legend><table aria-label="Part palettes"><thead><tr><th scope="col">Palette</th><th scope="col">Colors</th></tr></thead><tbody>${rows.join("")}</tbody></table>`
+            item.materials.forEach((part, index) => {
+                const select = panel.querySelector(`[data-color="${index}"]`)
+                select.value = this.colors[slot][index]
+                assert(select.value === this.colors[slot][index], "unknown selected palette")
+                select.addEventListener("change", () => {
+                    const choice = this.palettes.get(select.value)
+                    assert(
+                        choice && (choice.material !== null || part.variants.includes(choice.id)),
+                        "incompatible palette selection",
+                    )
+                    this.randomizeRequest = null
+                    this.colors[slot][index] = select.value
+                    this.updatePalettes(slot)
+                    void this.updatePreview()
+                })
             })
         }
-        const inventory = this.required('[data-element="inventory"]')
-        inventory.before(panel)
+        this.required('[data-element="inventory"]').before(panel)
         this.updatePalettes(slot)
     }
     refreshPaletteControls(onlySlot = null) {
@@ -2565,27 +2675,29 @@ export class ViewCharacter extends ViewCanvasBase {
     updatePalettes(onlySlot = null) {
         const slot = this.selectedSlot
         if (slot === null || this.parts[slot] === null || (onlySlot !== null && slot !== onlySlot)) return
-        if (!this.palettes.has(this.paletteItem(slot).palette)) return // The panel explicitly shows loading.
-        const palette = this.palettes.get(this.colors[slot])
-        assert(palette, `missing ${slot} palette`)
-        const ramp = palette.colors.slice(1)
-        const canvas = canvasOf(ramp.length * 20, 16),
-            context = context2d(canvas)
-        ramp.forEach(([red, green, blue, alpha], index) => {
-            context.fillStyle = `rgba(${red}, ${green}, ${blue}, ${alpha / 255})`
-            context.fillRect(index * 20, 0, 20, 16)
+        if (!this.palettes.size) return
+        this.paletteItem(slot).materials.forEach((part, index) => {
+            const palette = this.palettes.get(this.colors[slot][index])
+            assert(palette, `missing ${slot} palette`)
+            const ramp = palette.colors.slice(1)
+            const canvas = canvasOf(ramp.length * 20, 16),
+                context = context2d(canvas)
+            ramp.forEach(([red, green, blue], i) => {
+                context.fillStyle = `rgb(${red}, ${green}, ${blue})`
+                context.fillRect(i * 20, 0, 20, 16)
+            })
+            const preview = this.required(`[data-palette="${index}"]`)
+            setPreview(preview, [canvas])
+            assert(preview.parentElement instanceof HTMLTableCellElement, "palette color cell required")
+            const colors = ramp.map(
+                (rgba) =>
+                    `#${rgba
+                        .slice(0, 3)
+                        .map((channel) => channel.toString(16).padStart(2, "0"))
+                        .join("")}`,
+            )
+            preview.parentElement.setAttribute("aria-label", `${part.name}, ${palette.name}: ${colors.join(", ")}`)
         })
-        const preview = this.required(`[data-palette="${slot}"]`)
-        setPreview(preview, [canvas])
-        assert(preview.parentElement instanceof HTMLTableCellElement, "palette color cell required")
-        const colors = ramp.map(
-            (rgba) =>
-                `#${rgba
-                    .slice(0, 3)
-                    .map((channel) => channel.toString(16).padStart(2, "0"))
-                    .join("")}`,
-        )
-        preview.parentElement.setAttribute("aria-label", `${palette.name}: ${colors.join(", ")}`)
     }
     updateStatus() {
         if (this.iconScheduler.failed) {

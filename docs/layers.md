@@ -67,27 +67,28 @@ Icons browser-decode the original supplied bytes in their original format and
 size. There is no 32px, indexed-PNG or GPL assumption for icon data. The approved
 CSS sizing of empty/remove UI icons is a separate, unchanged layout exception.
 
-Sprite BLOBs are fetched and decoded lazily per selected animation/body pack.
-Indexed PNG decoding preserves original indices, including duplicate RGB roles;
-never recover indices by matching decoded RGB pixels. Other browser-supported
-image formats decode to original RGBA with no fabricated palette indices and no
-recoloring.
+Sprite BLOBs are fetched lazily for the selected animation and body. Each
+`sprites.roles` BLOB contains pairs of bytes: PNG palette index, then
+`(channel << 4) | shade`. Both fields are zero-based, with all 16 × 16 values
+available. An absent pair keeps the original color. A NULL BLOB means a fixed
+drawing. Masks never have roles. Preserve the PNG index even for repeated RGB
+values and keep the original alpha for every pixel. Native RGBA images are
+not remapped. Never infer channels in the View from RGB or filenames.
 
-Indexed sprites default to their **original embedded palette**, not an assumed
-exact match with GPL colors. Alternative recoloring requires an equal palette
-index count; RGBA sprites remain unchanged. Mask colors are independent of item
-palette selections.
+`inventory.materials` is an ordered JSON array of item-local channels. Each
+record has `channel`, `name`, `material`, default `palette` and `variants` (local
+palette IDs). Multiple channels may use the same material independently. The
+View verifies each referenced default shade against the embedded RGB before
+using the sheet. For both animation and spritesheet rendering, build a 256-entry
+color lookup per item. A shared override with a different shade count uses
+the nearest proportional position between the first and last shades. One-shade
+sources use the middle of the target ramp. No colors are interpolated.
 
-`palettes(id, name, data)` stores the filename stem, required GPL `Name:` value,
-and full original UTF-8 GPL text. Comments, spacing, line endings, `Columns:` and
-color names are preserved. No JSON color array is persisted. Named colors have
-no automatic material semantics.
-
-GPL requires `GIMP Palette` on the first line, one nonempty `Name:`, optional
-`Columns:` (0–256), comments starting with `#`, and 1–255 RGB entries (0–255).
-Color names are optional and may contain spaces. Metadata precedes entries.
-Transparent index 0 is implicit for parsed GPL alternatives; GPL has no alpha
-channel. These GPL rules do not constrain supplied icon or RGBA image formats.
+`palettes(id, name, data, material)` stores original UTF-8 GPL text, filename
+stem and GPL `Name:`. Shared ramps have a material family; NULL marks exact
+local alternatives available only to channels listing them. The GPL parser
+keeps the original order, comments and color names; material ramps allow 1–16
+RGB entries. The parser's implicit transparent entry is outside the shade count.
 
 ## Composition and conflicts
 
@@ -103,8 +104,8 @@ For one active animation and the selected packs:
    equipment UI Service tooltips. Structured slot/item IDs identify the cells; the error string is never parsed. Badges
    clear when a new preview request starts; stale requests cannot restore them.
    The user-approved View-local badge CSS changes no layer or rendering policy.
-3. Draw normal components into separate layer buffers using original pixels or
-   a compatible indexed palette alternative.
+3. Draw normal components into separate layer buffers, replacing only the RGB
+   of mapped indices with the selected material shades.
 4. Apply masks to their target drawing buffers: black keeps, opaque white erases.
    Masks use their own pixels, never the item's selected color palette. Multiple
    masks combine deletion; a mask on a currently empty target has nothing to erase.
@@ -147,7 +148,7 @@ elements. Transparency remains pending; no View-local CSS is added.
 
 Startup/Reset still issues exactly two queries: slots and animations through
 Host `/util/sql.js`. No slot is selected; inventory and recolor controls start
-empty. Slot activation first loads item metadata (`id, name, slot, palette, category`)
+empty. Slot activation first loads item metadata (`id, name, slot, materials, category` from `inventory`)
 with `WHERE slot = ?`. The approved flow is **data → icons → compatibility**:
 show cells immediately after metadata loads, progressively fetch, decode and
 publish the currently demanded inventory icons, then yield for paint before

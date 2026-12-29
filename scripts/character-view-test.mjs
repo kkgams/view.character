@@ -19,7 +19,7 @@ export function evaluateView(
         "ViewCanvasBase",
         "customElements",
         "ensureThemeStylesheetLink",
-        `${source}\nreturn { ViewCharacter, animationSettings, selectAnimationPack, orderedComponents, parseGpl, decodeIndexedPng, decodeSourceImage, decodeSprite, sourcePixels, validateMask, loadCatalog, loadInventory, loadInventorySupport, loadSpriteMetadata, loadPalettes, pixelsForImage, composeFrame }`,
+        `${source}\nreturn { bindRoles, materialTable, ViewCharacter, animationSettings, selectAnimationPack, orderedComponents, parseGpl, decodeIndexedPng, decodeSourceImage, decodeSprite, sourcePixels, validateMask, loadCatalog, loadInventory, loadInventorySupport, loadSpriteMetadata, loadPalettes, pixelsForImage, composeFrame }`,
     )(
         sql,
         runtime,

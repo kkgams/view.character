@@ -8,7 +8,7 @@ function fixture(types = ["f", "f"], slot = "body") {
     const item = {
         id: "selected",
         slot,
-        palette: "original",
+        materials: [],
         sheets: new Map(types.map((body, i) => [`animation-${i}`, [{ body }]])),
     }
     const calls = []

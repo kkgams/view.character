@@ -157,6 +157,7 @@ const image = (indices, colors = palette) => ({
     height: 4,
     indices: new Uint8Array(indices),
     palette: colors,
+    roles: [null, 1, 2],
 })
 const component = (item, layer, mask, img) => ({
     id: `${item}/${layer}`,
@@ -214,13 +215,13 @@ function rows() {
                 durations_ms: JSON.stringify(animation.durations_ms),
             },
         ],
-        palettes: [{ id: "twin", name: "Twin", data: gpl }],
-        items: [
+        palettes: [{ id: "twin", name: "Twin", material: "body", data: gpl }],
+        inventory: [
             {
                 id: "body/base",
                 name: "Base",
                 slot: "body",
-                palette: "twin",
+                materials: "[]",
                 category: null,
                 icon: [...png({ width: 32, height: 32 })],
             },
@@ -243,7 +244,7 @@ function stub(data) {
         queryObjects: async (query, columns, parameters = []) => {
             assert.ok(Array.isArray(columns) && columns.length)
             const table = /FROM (\w+)/.exec(query)[1]
-            const filter = table === "items" ? "slot" : table === "sprites" ? "item" : null
+            const filter = table === "inventory" ? "slot" : table === "sprites" ? "item" : null
             assert.equal(
                 query,
                 table === "slots"
@@ -282,23 +283,24 @@ test("startup loads only slots and local animation settings", async () => {
 })
 test("inventory metadata is validated on demand, without requiring palettes or sprites", async () => {
     const data = rows()
-    data.items[0].palette = "not-loaded"
+    const materials = [{ channel: 0, name: "Skin", material: "body", palette: "not-loaded", variants: [] }]
+    data.inventory[0].materials = JSON.stringify(materials)
     data.palettes = []
     data.sprites = []
     assert.deepEqual(await loadInventory(stub(data), "body"), [
-        { id: "body/base", name: "Base", slot: "body", palette: "not-loaded", category: null, sheets: null },
+        { id: "body/base", name: "Base", slot: "body", materials, category: null, sheets: null },
     ])
     for (const [mutate, pattern] of [
-        [(d) => (d.items[0].id = "body/base\n"), /item ID/],
-        [(d) => (d.items[0].name = ""), /item name/],
-        [(d) => (d.items[0].palette = ""), /palette/],
-        [(d) => d.items.push({ ...d.items[0] }), /duplicate/],
+        [(d) => (d.inventory[0].id = "body/base\n"), /item ID/],
+        [(d) => (d.inventory[0].name = ""), /item name/],
+        [(d) => (d.inventory[0].materials = JSON.stringify([{ ...materials[0], palette: "" }])), /palette/],
+        [(d) => d.inventory.push({ ...d.inventory[0] }), /duplicate/],
     ]) {
         const d = rows()
         mutate(d)
         await assert.rejects(loadInventory(stub(d), "body"), pattern)
     }
-    data.items = []
+    data.inventory = []
     assert.deepEqual(await loadInventory(stub(data), "body"), [])
 })
 test("selected item sprite metadata validates references, layers, masks and duplicate IDs", async () => {
@@ -405,7 +407,7 @@ test("PNG validates chunk structure, critical types and decompressed size", asyn
 test("source sprite pixels preserve native RGBA and indexed palette without RGB inference", () => {
     const rgba = { width: 1, height: 1, pixels: new Uint8ClampedArray([9, 8, 7, 123]) }
     assert.deepEqual([...sourcePixels(rgba, null)], [9, 8, 7, 123])
-    const indexed = { width: 2, height: 1, indices: new Uint8Array([1, 2]), palette }
+    const indexed = { width: 2, height: 1, indices: new Uint8Array([1, 2]), palette, roles: [null, 1, 2] }
     assert.deepEqual([...sourcePixels(indexed, null)], palette.slice(1).flat())
     assert.deepEqual(
         [
@@ -417,7 +419,7 @@ test("source sprite pixels preserve native RGBA and indexed palette without RGB 
         ],
         [1, 2, 3, 255, 4, 5, 6, 255],
     )
-    assert.throws(() => sourcePixels(indexed, [[0, 0, 0, 0]]), /count/)
+    assert.throws(() => sourcePixels(indexed, [[0, 0, 0, 0]]), /missing material shade/)
 })
 test("mask validation accepts binary source pixels without imposing an indexed format", () => {
     const rgba = {

@@ -9,7 +9,7 @@ import { evaluateView } from "./character-view-test.mjs"
 // artwork, producer checkout, Host modules or schema builder is needed.
 const { selectAnimationPack, loadCatalog, loadInventory, loadSpriteMetadata, loadPalettes } = evaluateView()
 const metadataColumns = ["id", "item", "animation", "layer", "mask", "body"]
-const blobColumns = [...metadataColumns, "data"]
+const blobColumns = [...metadataColumns, "data", "roles"]
 const state = { animation: "walk", body: "m" }
 const metadata = (id, body = "mf", layer = 999, mask = 0) => ({
     id,
@@ -33,7 +33,7 @@ function packDatabase(rows, transform = (result) => result) {
             assert.ok(ids.length > 0 && ids.length <= 256, "BLOB requests contain 1–256 explicit IDs")
             assert.equal(
                 query.replace(/,\s*/g, ", "),
-                "SELECT id, item, animation, layer, mask, body, data FROM sprites " +
+                "SELECT id, item, animation, layer, mask, body, data, roles FROM sprites " +
                     "WHERE item = ? AND animation = ? AND id IN (" +
                     ids.map(() => "?").join(", ") +
                     ") ORDER BY id",
@@ -144,15 +144,15 @@ function catalogRecords(itemCount = 1, spriteCount = 1025) {
         id: index === 0 ? "body/base" : `body/item-${String(index).padStart(4, "0")}`,
         name: `Item ${index}`,
         slot: "body",
-        palette: "skin",
+        materials: "[]",
         category: null,
         icon: [7, 8, 9],
     }))
     return {
         slots: [{ id: "body", name: "Body", icon: "person" }],
         animations: [{ id: "walk", name: "Walking" }],
-        palettes: [{ id: "skin", name: "Skin", data: "GIMP Palette\nName: Skin\n1 2 3 visible\n" }],
-        items,
+        palettes: [{ id: "skin", name: "Skin", material: "body", data: "GIMP Palette\nName: Skin\n1 2 3 visible\n" }],
+        inventory: items,
         sprites: Array.from({ length: spriteCount }, (_, index) =>
             metadata(`opaque/${String(index * 3 + 11).padStart(6, "0")}.f`),
         ),
@@ -162,8 +162,8 @@ function catalogRecords(itemCount = 1, spriteCount = 1025) {
 const catalogColumns = {
     slots: ["id", "name", "icon", "requiredItems"],
     animations: ["id", "name"],
-    palettes: ["id", "name", "data"],
-    items: ["id", "name", "slot", "palette", "category"],
+    palettes: ["id", "name", "data", "material"],
+    inventory: ["id", "name", "slot", "materials", "category"],
     sprites: metadataColumns,
 }
 function pagedDatabase(records) {
@@ -176,11 +176,11 @@ function pagedDatabase(records) {
             assert.deepEqual(columns, catalogColumns[table], `${table}: exact consumer columns`)
             const select = `SELECT ${columns.join(", ")} FROM ${table}`
             const previous = calls.filter((call) => call.table === table)
-            if (table === "items" || table === "sprites") {
+            if (table === "inventory" || table === "sprites") {
                 assert.equal(columns.includes("data"), false, "metadata paging must not fetch sprite BLOBs")
                 assert.equal(columns.includes("icon"), false, "metadata paging must not fetch item icon BLOBs")
-                const filter = table === "items" ? "slot" : "item"
-                const value = table === "items" ? "body" : "body/base"
+                const filter = table === "inventory" ? "slot" : "item"
+                const value = table === "inventory" ? "body" : "body/base"
                 assert.equal(
                     query,
                     `${select} WHERE ${filter} = ?${previous.length ? " AND id > ?" : ""} ORDER BY id LIMIT 512`,
@@ -201,11 +201,11 @@ function pagedDatabase(records) {
                 assert.equal(previous.length, 0, "small tables retain their original single SELECT")
             }
             const rows =
-                table === "items" || table === "sprites"
+                table === "inventory" || table === "sprites"
                     ? records[table]
                           .filter(
                               (row) =>
-                                  row[table === "items" ? "slot" : "item"] === parameters[0] &&
+                                  row[table === "inventory" ? "slot" : "item"] === parameters[0] &&
                                   (parameters.length === 1 || row.id > parameters[1]),
                           )
                           .slice(0, 512)
@@ -224,7 +224,7 @@ for (const itemCount of [1, 512, 1025])
     test(`lazy demands keyset-page ${itemCount} inventory records and 1025 selected-item sprites`, async () => {
         const records = catalogRecords(itemCount),
             before = structuredClone(records)
-        records.items.push({ id: "hair/unrequested", name: "Unrequested", slot: "hair", palette: "missing" })
+        records.inventory.push({ id: "hair/unrequested", name: "Unrequested", slot: "hair", palette: "missing" })
         records.sprites.push({ ...metadata("unrequested"), item: "hair/unrequested" })
         const snapshot = structuredClone(records)
         const database = pagedDatabase(records)
@@ -238,7 +238,7 @@ for (const itemCount of [1, 512, 1025])
         const inventory = await loadInventory(database, "body")
         assert.deepEqual(
             inventory.map((row) => row.id),
-            before.items.map((row) => row.id),
+            before.inventory.map((row) => row.id),
             "keep SQL item order",
         )
         assert.ok(inventory.every((row) => row.sheets === null && !Object.hasOwn(row, "icon")))
@@ -262,7 +262,7 @@ for (const itemCount of [1, 512, 1025])
             spriteCalls.map((call) => call.parameters),
             [["body/base"], ["body/base", before.sprites[511].id], ["body/base", before.sprites[1023].id]],
         )
-        const itemCalls = database.calls.filter((call) => call.table === "items")
+        const itemCalls = database.calls.filter((call) => call.table === "inventory")
         assert.deepEqual(
             itemCalls.map((call) => call.rows.length),
             itemCount === 1 ? [1] : itemCount === 512 ? [512, 0] : [512, 512, 1],
